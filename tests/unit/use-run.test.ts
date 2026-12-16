@@ -451,6 +451,40 @@ describe('useRun execution', () => {
     expect(result.current.results).toEqual(quoted.map((p) => ({ planId: p.id, status: 'failed', error: TX_ERROR.network })))
   })
 
+  it('does not prompt an owner again in this run once it declined: its later sell chunks fail rejected', async () => {
+    const OTHER = Keypair.generate().publicKey.toBase58()
+    signers.set(OTHER, signer(OTHER))
+    deps.balances.set(OTHER, 1_000_000_000n)
+    // Chunk 1: OWNER x3 and OTHER x2; chunk 2: OWNER x1 and OTHER x1.
+    const owners = [OWNER, OWNER, OWNER, OTHER, OTHER, OWNER, OTHER]
+    const quoted = owners.map((o) => sellPlan(sellReq(o)))
+    quoteMock.mockResolvedValue(quoted)
+    executeMock.mockImplementationOnce(async (_c, plans, _s, _j, onUpdate) =>
+      plans.map((p) => {
+        const r: TxResult =
+          p.owner === OWNER ? { planId: p.id, status: 'failed', error: TX_ERROR.rejected } : { planId: p.id, status: 'confirmed', signature: 's' }
+        onUpdate(r)
+        return r
+      }),
+    )
+    const { result } = setup()
+    await act(() => result.current.planSells(owners.map((o) => sellReq(o)), WSOL_MINT))
+
+    await act(() => result.current.run())
+
+    const later = quoted.slice(5)
+    expect(executeMock).toHaveBeenCalledTimes(2)
+    // Only OTHER's sell of the second chunk is refreshed and sent.
+    expect(refreshMock.mock.calls[1][2]).toEqual([later[1]])
+    expect(executeMock.mock.calls[1][1]).toEqual([later[1]])
+    expect(result.current.results.find((r) => r.planId === later[0].id)).toEqual({
+      planId: later[0].id,
+      status: 'failed',
+      error: TX_ERROR.rejected,
+    })
+    expect(result.current.results.find((r) => r.planId === later[1].id)?.status).toBe('confirmed')
+  })
+
   it('marks plans without a final result as outcome unknown if execution throws', async () => {
     const plan = rpcPlan([action()])
     buildMock.mockResolvedValue([plan])

@@ -2,7 +2,7 @@
 
 import { useId, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
+import { Input, noTextAssist } from '@/components/ui/input'
 import { t } from '@/lib/i18n'
 import { useWallets } from '@/state/wallets'
 
@@ -28,9 +28,12 @@ export function VaultControls() {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<Message | null>(null)
+  // Forget takes a second click on the same button; any other action cancels the first.
+  const [confirmForget, setConfirmForget] = useState(false)
   const id = useId()
 
   async function run(action: () => Promise<string>) {
+    setConfirmForget(false)
     setBusy(true)
     setMessage(null)
     try {
@@ -65,7 +68,7 @@ export function VaultControls() {
         <Input
           id={`${id}-password`}
           type="password"
-          autoComplete="new-password"
+          {...noTextAssist}
           placeholder={t('vault.password')}
           className="w-56"
           value={password}
@@ -84,14 +87,19 @@ export function VaultControls() {
         </Button>
         <Button
           disabled={busy}
-          onClick={() =>
+          onClick={() => {
+            if (!confirmForget) {
+              setConfirmForget(true)
+              setMessage(null)
+              return
+            }
             void run(async () => {
               await forgetDevice()
               return t('vault.forgotten')
             })
-          }
+          }}
         >
-          {t('vault.forget')}
+          {confirmForget ? t('vault.forgetConfirm') : t('vault.forget')}
         </Button>
       </form>
       {message ? (

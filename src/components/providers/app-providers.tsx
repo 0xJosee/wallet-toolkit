@@ -7,6 +7,7 @@ import type { Adapter } from '@solana/wallet-adapter-base'
 import { ConnectionProvider, WalletProvider } from '@solana/wallet-adapter-react'
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui'
 import { useSettings } from '@/state/settings'
+import { useWalletNotice } from '@/state/wallet-notice'
 // Vendored copy without the remote font @import that the CSP blocks.
 import '@/styles/wallet-adapter.css'
 import { ThemeProvider } from './theme-provider'
@@ -14,8 +15,9 @@ import { ThemeProvider } from './theme-provider'
 // Wallet Standard only: wallets announce themselves, nothing is bundled per wallet.
 const WALLETS: Adapter[] = []
 const CONNECTION_CONFIG: ConnectionConfig = { commitment: 'confirmed' }
-// The default handler logs to the console and opens wallet sites; the wallet button already shows the outcome.
-const ignoreWalletError = () => {}
+// Instead of the default handler (console log, opening wallet sites): a short message in the
+// connected-wallet panel for connection errors, never the wallet's own error text.
+const reportWalletError = (e: unknown) => useWalletNotice.getState().report(e)
 
 let browserQueryClient: QueryClient | undefined
 
@@ -42,7 +44,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={getQueryClient()}>
       <ConnectionProvider endpoint={endpoint} config={CONNECTION_CONFIG}>
-        <WalletProvider wallets={WALLETS} autoConnect onError={ignoreWalletError}>
+        <WalletProvider wallets={WALLETS} autoConnect onError={reportWalletError}>
           <WalletModalProvider>
             <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false} disableTransitionOnChange>
               {children}

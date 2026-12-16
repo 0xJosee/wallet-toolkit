@@ -207,7 +207,8 @@ const clock = (d: RunDeps) => (d.now ?? Date.now)()
 
 /**
  * Preview → sign → progress for one batch of actions. rpc plans are sent first, then sells in
- * chunks of SELL_CHUNK, each refreshed (re-quoted if stale) right before it is signed.
+ * chunks of SELL_CHUNK, each refreshed (re-quoted if stale) right before it is signed. Once an
+ * owner's plans fail 'rejected', its later sell chunks fail 'rejected' too, without a new prompt.
  */
 export function useRun(deps: RunDeps): RunApi {
   const [state, setState] = useState<Snapshot>(IDLE)
@@ -268,9 +269,12 @@ export function useRun(deps: RunDeps): RunApi {
       results.set(r.planId, r)
       publish()
     }
+    // Owners who declined a prompt (or let it time out): not asked again in this run.
+    const declined = new Set<string>()
     const execute = async (batch: PlannedTx[], signers: Map<string, SolSigner>) => {
       const out = await executePlans(d.conn, batch, signers, d.jup, record)
       for (const r of out ?? []) if (r) record(r)
+      for (const p of batch) if (results.get(p.id)?.error === TX_ERROR.rejected) declined.add(p.owner)
     }
     set({ phase: 'running', results: [] })
 
@@ -292,7 +296,12 @@ export function useRun(deps: RunDeps): RunApi {
       const rpc = plans.filter((p) => p.via === 'rpc' && sendable(p))
       if (rpc.length > 0) await execute(rpc, signers)
 
-      for (const chunk of chunkSells(plans.filter((p) => p.via === 'jupiter' && sendable(p)))) {
+      for (const planned of chunkSells(plans.filter((p) => p.via === 'jupiter' && sendable(p)))) {
+        for (const p of planned) {
+          if (declined.has(p.owner)) record({ planId: p.id, status: 'failed', error: TX_ERROR.rejected })
+        }
+        const chunk = planned.filter((p) => !declined.has(p.owner))
+        if (chunk.length === 0) continue
         let fresh: PlannedTx[] | null = null
         try {
           fresh = await refreshStale(d.jup, d.conn, chunk, clock(d))

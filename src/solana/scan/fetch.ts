@@ -73,6 +73,12 @@ async function fetchAssets(conn: Connection, owner: string): Promise<DasAsset[]>
   }
 }
 
+/** The owner's account holding the NFT (amount 1), else the first one of that mint. */
+function nftTokenAccount(mint: string, tokens: TokenAccountRow[]): string | null {
+  const ofMint = tokens.filter((t) => t.mint === mint)
+  return (ofMint.find((t) => t.rawAmount === 1n) ?? ofMint[0])?.address ?? null
+}
+
 function toNftRow(a: DasAsset, owner: string, tokens: TokenAccountRow[]): NftRow {
   const standard = nftStandard(a)
   const group = a.grouping?.find((g) => g.group_key === 'collection')
@@ -85,7 +91,7 @@ function toNftRow(a: DasAsset, owner: string, tokens: TokenAccountRow[]): NftRow
     standard,
     collection: group?.group_value ?? null,
     collectionVerified: group && typeof group.verified === 'boolean' ? group.verified : null,
-    tokenAccount: hasTokenAccount ? (tokens.find((t) => t.mint === a.id)?.address ?? null) : null,
+    tokenAccount: hasTokenAccount ? nftTokenAccount(a.id, tokens) : null,
     burnable: isNftBurnable(standard),
     reclaimEstLamports:
       standard === 'nft' || standard === 'pnft'

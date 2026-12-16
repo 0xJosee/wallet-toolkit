@@ -25,10 +25,11 @@ This tool handles private keys. The claims below describe what the code in `src/
   - `src/app/api/jup/[...path]` accepts only `GET swap/v2/order`, `POST swap/v2/execute`, `GET price/v3` and `GET tokens/v2/search`, and forwards them to `https://api.jup.ag/` with the server-side `x-api-key`. POST bodies are limited to 16 KiB (16,384 bytes). Responses are cached for 30 s (`price/v3`) or 1 h (`tokens/v2/search`) on success, and not at all otherwise.
   - Both proxies refuse a request whose `Sec-Fetch-Site` header is present and not `same-origin` (403), so another site cannot make its visitors' browsers spend the site's keys. A request without the header (curl, server-side tools) is allowed and left to the firewall. A POST must have `Content-Type: application/json` (else 415).
   - Upstream calls do not follow redirects (a 3xx answers 502) and time out after 20 s (504). Upstream bodies are streamed through, not buffered, and every answer is labelled `application/json`.
-- **Strict Content Security Policy** (`src/config/security-headers.ts`).
-  - `connect-src`: `'self'`, `https://api.jup.ag`, and the custom RPC hosts listed under Limits.
-  - `img-src`: `'self' data: blob: https:`.
-  - `script-src` is `'self' 'unsafe-inline'` in production (`'unsafe-eval'` is added in development only). Frames are denied, and `Referrer-Policy` is `no-referrer`.
+- **Content Security Policy** (`src/config/security-headers.ts`). It mainly limits where the page can connect; it does not block inline scripts.
+  - `connect-src` is an allowlist: `'self'`, `https://api.jup.ag`, the custom RPC hosts listed under Limits, and `ws://localhost:*` (the Mobile Wallet Adapter's local connection to the wallet app on Android). `fetch`, XHR and WebSocket calls to any other host are blocked.
+  - `script-src` is `'self' 'unsafe-inline'`: inline scripts are allowed (Next.js renders them without nonces). `'unsafe-eval'` is not allowed in production; it is added in development only.
+  - `img-src` is `'self' data: blob: https:`, so an image can load from any https host (NFT images, which are off by default).
+  - `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`; the page cannot be framed (`frame-ancestors 'none'`, `X-Frame-Options: DENY`), and `Referrer-Policy` is `no-referrer`.
 - **No analytics and no error tracking.** No such dependency or script is present.
 - **Every transaction is simulated before signing.** A transaction whose simulation fails is not sent. Before sending, each signature the app is responsible for is checked against the final signed message. If a wallet changed the message, the exact signed bytes are simulated again with signature verification, and the transaction is sent only if that passes.
 - **Jupiter orders are treated as untrusted.** The order transaction is decoded, the owner must be one of its signers, and the quoted input amount must equal the requested amount. The transaction is then simulated and its post-state is compared with the pre-state (`stateSafe` in `src/solana/ops/sell.ts`):
@@ -40,7 +41,7 @@ This tool handles private keys. The claims below describe what the code in `src/
   - the proceeds (what you receive) are verified in the simulation, to within 3 % of the quote: for USDC, what your USDC account gained; for SOL, what your SOL balance gained plus the fee and any rent you paid for a new output account, plus what your wSOL account gained. An order that pays less, or whose proceeds cannot be read, is discarded.
 - **Known limitation.** The proceeds check uses the simulation at quote time; what lands on chain can still differ within the order's slippage. A Jupiter order older than 30 s is re-quoted right before signing, simulated and checked again, and the sale is dropped if the new output is more than 1 % below the previewed one. The extensions of newly created token accounts and writable accounts that neither hold your public key nor become your token accounts are not checked.
 - **NFT images are off by default.** An image URL points at a server chosen by the NFT creator, so images load only after you switch them on, for that page visit only.
-- **Burn confirmation.** Burning a token priced at or above the dust threshold, or an NFT from a verified collection, requires typing `BURN`.
+- **Burn confirmation.** Typing `BURN` is required to burn a token priced at or above the dust threshold, and to burn an NFT whose collection is verified or whose collection's verification is unknown. NFTs without a collection or with an unverified one are treated as spam and need no typed confirmation.
 
 Custom RPC URLs and a custom Jupiter API key set in Settings are stored in the browser's localStorage. With them, the browser calls those hosts directly instead of using the proxies.
 
@@ -59,10 +60,11 @@ Requires Node.js and pnpm 10 (`packageManager` is `pnpm@10.33.0`). The repositor
 
 ```bash
 pnpm install
-pnpm dev        # development server
-pnpm test       # unit tests (vitest)
-pnpm test:e2e   # end-to-end tests (Playwright)
-pnpm build      # production build
+pnpm dev             # development server
+pnpm test            # unit tests (vitest)
+pnpm test:e2e        # end-to-end tests (Playwright) against the dev server
+pnpm test:e2e:prod   # the same tests against a production build (production CSP)
+pnpm build           # production build
 ```
 
 ## Environment variables

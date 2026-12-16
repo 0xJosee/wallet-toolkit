@@ -44,6 +44,8 @@ export const en = {
 
   'connected.intro': 'Connect a Solana wallet. It signs in its own window, so this page never sees its keys.',
   'connected.address': 'Connected',
+  'wallet.err.notReady': 'That wallet is not installed or not available in this browser.',
+  'wallet.err.connect': 'The wallet did not connect. Open or unlock it and try again.',
 
   'multi.addresses.label': 'Addresses (view only)',
   'multi.addresses.hint': 'One per line, or separated by spaces or commas.',
@@ -90,6 +92,7 @@ export const en = {
   'vault.save': 'Remember',
   'vault.unlock': 'Unlock',
   'vault.forget': 'Forget',
+  'vault.forgetConfirm': 'Click again to confirm',
   'vault.saved': 'Keys saved on this device, encrypted with your password.',
   'vault.unlocked': 'Keys unlocked: {count}',
   'vault.forgotten': 'Saved keys removed from this device.',

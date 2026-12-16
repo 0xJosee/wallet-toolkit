@@ -54,16 +54,17 @@ function tryBuild(build: () => Action): Action | null {
 }
 
 /**
- * Preselected by category: empty → close, wsol → unwrap, unpriced and sus → burn, and every
- * delegation except on frozen and NFT accounts → revoke. Dust and valuable tokens are never
- * preselected. Ids are token-account addresses.
+ * Preselected by category: empty → close, wsol → unwrap, unpriced → burn, sus → burn only when it
+ * has no price or is worth less than `dustUsd`, and every delegation except on frozen and NFT
+ * accounts → revoke. Dust and valuable tokens are never preselected. Ids are token-account addresses.
  */
-export function defaultSelection(classified: ClassifiedToken[]): CleanupSelection {
+export function defaultSelection(classified: ClassifiedToken[], dustUsd: number): CleanupSelection {
   const ids = (keep: (tok: ClassifiedToken) => boolean) => classified.filter(keep).map((tok) => tok.address)
+  const cheapSus = (tok: ClassifiedToken) => tok.category === 'sus' && (tok.usdValue === null || tok.usdValue < dustUsd)
   return {
     close: ids((tok) => tok.category === 'empty'),
     unwrap: ids((tok) => tok.category === 'wsol'),
-    burn: ids((tok) => tok.category === 'unpriced' || tok.category === 'sus'),
+    burn: ids((tok) => tok.category === 'unpriced' || cheapSus(tok)),
     revoke: ids(
       (tok) => tok.delegate !== null && tok.category !== 'frozen' && tok.category !== 'nft' && tok.state !== 'frozen',
     ),
@@ -114,7 +115,7 @@ export function CleanupTool({
     const rows = wallets.flatMap((w) => w.rows)
     const removable = new Set(rows.filter((r) => r.canRemove).map((r) => r.tok.address))
     const revocable = new Set(rows.filter((r) => r.canRevoke).map((r) => r.tok.address))
-    const d = defaultSelection(rows.map((r) => r.tok))
+    const d = defaultSelection(rows.map((r) => r.tok), dustUsd)
     return {
       close: new Set(d.close.filter((id) => removable.has(id))),
       burn: new Set(d.burn.filter((id) => removable.has(id))),

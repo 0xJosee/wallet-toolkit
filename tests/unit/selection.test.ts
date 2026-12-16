@@ -26,16 +26,28 @@ const tok = (category: TokenCategory, o: Partial<ClassifiedToken> = {}): Classif
 })
 
 describe('defaultSelection', () => {
+  const DUST = 1
   it('preselects close, unwrap and burn by category, never dust or valuable', () => {
-    expect(defaultSelection([tok('empty'), tok('wsol'), tok('unpriced'), tok('sus'), tok('dust'), tok('valuable')]))
+    expect(defaultSelection([tok('empty'), tok('wsol'), tok('unpriced'), tok('sus'), tok('dust'), tok('valuable')], DUST))
       .toEqual({ close: ['empty'], unwrap: ['wsol'], burn: ['unpriced', 'sus'], revoke: [] })
+  })
+
+  it('preselects a suspicious token for burning only when it is unpriced or below the dust threshold', () => {
+    const rows = [
+      tok('sus', { address: 'sus-unpriced', usdValue: null }),
+      tok('sus', { address: 'sus-dust', usdValue: 0.99 }),
+      tok('sus', { address: 'sus-at-threshold', usdValue: 1 }),
+      tok('sus', { address: 'sus-valuable', usdValue: 250 }),
+    ]
+    expect(defaultSelection(rows, DUST).burn).toEqual(['sus-unpriced', 'sus-dust'])
+    expect(defaultSelection(rows, 500).burn).toEqual(['sus-unpriced', 'sus-dust', 'sus-at-threshold', 'sus-valuable'])
   })
 
   it('revokes every delegation except on frozen and NFT accounts', () => {
     const rows = (['empty', 'wsol', 'unpriced', 'sus', 'dust', 'valuable', 'frozen', 'nft'] as const).map((c) =>
       tok(c, { address: `${c}-delegated`, delegate: 'D' }),
     )
-    expect(defaultSelection(rows).revoke).toEqual([
+    expect(defaultSelection(rows, DUST).revoke).toEqual([
       'empty-delegated',
       'wsol-delegated',
       'unpriced-delegated',
@@ -46,7 +58,7 @@ describe('defaultSelection', () => {
   })
 
   it('never preselects frozen or NFT accounts for anything', () => {
-    const sel = defaultSelection([tok('frozen', { rawAmount: 0n }), tok('nft', { decimals: 0, rawAmount: 1n })])
+    const sel = defaultSelection([tok('frozen', { rawAmount: 0n }), tok('nft', { decimals: 0, rawAmount: 1n })], DUST)
     expect(sel).toEqual({ close: [], unwrap: [], burn: [], revoke: [] })
   })
 })

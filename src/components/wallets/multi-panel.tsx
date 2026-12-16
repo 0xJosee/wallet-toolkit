@@ -3,7 +3,7 @@
 import { useId, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { fieldClass } from '@/components/ui/input'
+import { fieldClass, noTextAssist } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { repoUrl } from '@/config/constants'
 import { t } from '@/lib/i18n'
@@ -47,7 +47,7 @@ function AddressInput() {
       <label htmlFor={id} className={labelClass}>
         {t('multi.addresses.label')}
       </label>
-      <Textarea ref={ref} id={id} autoComplete="off" spellCheck={false} placeholder={t('multi.addresses.hint')} />
+      <Textarea ref={ref} id={id} {...noTextAssist} placeholder={t('multi.addresses.hint')} />
       <Button onClick={add}>{t('multi.addresses.add')}</Button>
       {result?.secret ? (
         <p role="alert" className="text-brand text-sm">
@@ -106,16 +106,7 @@ function KeyImport() {
       <label htmlFor={id} className={labelClass}>
         {t('multi.keys.label')}
       </label>
-      <Textarea
-        ref={ref}
-        id={id}
-        autoComplete="off"
-        autoCorrect="off"
-        autoCapitalize="off"
-        spellCheck={false}
-        data-1p-ignore
-        placeholder={t('multi.keys.hint')}
-      />
+      <Textarea ref={ref} id={id} {...noTextAssist} data-1p-ignore placeholder={t('multi.keys.hint')} />
       <div className="flex flex-wrap items-center gap-2">
         <Button onClick={importField}>{t('multi.keys.import')}</Button>
         <label className="border-rule hover:border-brand hover:text-brand focus-within:border-brand cursor-pointer rounded-md border px-3.5 py-2 font-mono text-[12.5px] transition-colors">

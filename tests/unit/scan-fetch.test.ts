@@ -59,6 +59,30 @@ describe('scanWallet', () => {
     expect(s.tokens).toHaveLength(3)
   })
 
+  it('points an NFT at the owner account that holds it, not an empty one of the same mint', async () => {
+    const acct = (pubkey: string, amount: string) => ({
+      pubkey: pk(pubkey),
+      account: {
+        lamports: 2_039_280,
+        owner: TOKEN_PROGRAM_ID.toBase58(),
+        executable: false,
+        data: {
+          program: 'spl-token',
+          space: 165,
+          parsed: { type: 'account', info: { isNative: false, mint: 'NftMintX', owner: OWNER, state: 'initialized', tokenAmount: { amount, decimals: 0, uiAmountString: amount } } },
+        },
+      },
+    })
+    const conn = fakeConn()
+    vi.mocked(conn.getParsedTokenAccountsByOwner).mockImplementation(async (_o, f) => ({
+      context: { slot: 1 },
+      value: 'programId' in f && f.programId.equals(TOKEN_PROGRAM_ID) ? [acct('EmptyFirst', '0'), acct('Holder', '1')] : [],
+    }) as never)
+    rpc.mockResolvedValueOnce({ items: [{ id: 'NftMintX', interface: 'V1_NFT', content: { metadata: { name: 'x' } }, grouping: [], compression: { compressed: false } }] })
+    const s = await scanWallet(conn, OWNER)
+    expect(s.nfts[0]).toMatchObject({ id: 'NftMintX', tokenAccount: 'Holder' })
+  })
+
   it('pages DAS 500 assets at a time until a short page', async () => {
     const mk = (i: number) => ({ id: `n${i}`, interface: 'V1_NFT', content: { metadata: { name: 'x' } }, grouping: [], compression: { compressed: true } })
     rpc.mockResolvedValueOnce({ items: Array.from({ length: 500 }, (_, i) => mk(i)) })
