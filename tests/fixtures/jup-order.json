@@ -1,0 +1,55 @@
+{
+  "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "outputMint": "So11111111111111111111111111111111111111112",
+  "inAmount": "1000000",
+  "outAmount": "18594125",
+  "otherAmountThreshold": "18594125",
+  "swapMode": "ExactIn",
+  "slippageBps": 0,
+  "priceImpactPct": "-0.00048186226720891916",
+  "routePlan": [
+    {
+      "percent": 100,
+      "bps": 10000,
+      "usdValue": 0.9995541735010905,
+      "swapInfo": {
+        "ammKey": "Grr9WnZdcetQywtFXog81UhqmnJyvFhb4AT3ipw44mZP",
+        "label": "JupiterZ",
+        "inputMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        "outputMint": "So11111111111111111111111111111111111111112",
+        "inAmount": "1000000",
+        "outAmount": "18594125"
+      }
+    }
+  ],
+  "feeMint": "So11111111111111111111111111111111111111112",
+  "feeBps": 2,
+  "transaction": "FAKE_TX_BASE64",
+  "gasless": true,
+  "jitOptimized": false,
+  "signatureFeeLamports": 10000,
+  "signatureFeePayer": "Grr9WnZdcetQywtFXog81UhqmnJyvFhb4AT3ipw44mZP",
+  "prioritizationFeeLamports": 310,
+  "prioritizationFeePayer": "Grr9WnZdcetQywtFXog81UhqmnJyvFhb4AT3ipw44mZP",
+  "rentFeeLamports": 0,
+  "rentFeePayer": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+  "requestId": "01a28050-f1f9-70ce-8258-5760f57576ec",
+  "swapType": "rfq",
+  "router": "jupiterz",
+  "guaranteedPrice": true,
+  "quoteId": "e5c1f349-f25f-57e5-9df0-ddf5f4c408b1",
+  "maker": "Grr9WnZdcetQywtFXog81UhqmnJyvFhb4AT3ipw44mZP",
+  "taker": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+  "expireAt": "1797449171",
+  "platformFee": {
+    "feeBps": 2,
+    "feeMint": "So11111111111111111111111111111111111111112"
+  },
+  "inUsdValue": 0.9995541735010905,
+  "outUsdValue": 0.9990725260608492,
+  "swapUsdValue": 0.9995541735010905,
+  "priceImpact": -0.048186226720891914,
+  "mode": "ultra",
+  "transactionVersion": 0,
+  "totalTime": 60
+}

@@ -1,0 +1,31 @@
+[
+  {
+    "id": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "name": "USD Coin",
+    "symbol": "USDC",
+    "icon": "https://static.datapi.jup.ag/token-icons/6c4e5669d2a438653105399865445682e4a6cb51e19e1e61dc97578cd27bb9b2.webp",
+    "decimals": 6,
+    "isVerified": true,
+    "audit": {
+      "topHoldersPercentage": 26.547529859248176,
+      "devBalancePercentage": 2.57958536398051e-7,
+      "devMints": 1
+    },
+    "usdPrice": 0.9995541735010905
+  },
+  {
+    "id": "So11111111111111111111111111111111111111112",
+    "name": "Wrapped SOL",
+    "symbol": "SOL",
+    "icon": "https://static.datapi.jup.ag/token-icons/79a96c7b893fd899512411dd07a8adf6f9e26dd135989f51d46ddb50f0b8bb6c.webp",
+    "decimals": 9,
+    "isVerified": true,
+    "audit": {
+      "mintAuthorityDisabled": true,
+      "freezeAuthorityDisabled": true,
+      "topHoldersPercentage": 0.576248141454321,
+      "devMints": 1
+    },
+    "usdPrice": 53.75054751249276
+  }
+]
