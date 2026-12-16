@@ -1,19 +1,24 @@
 import { validateRpcPayload } from '@/server/allowlist'
 import { getServerEnv } from '@/server/env'
+import { readCappedBody } from '@/server/read-capped-body'
 
 const MAX_BODY_BYTES = 65_536
 const NO_STORE = { 'cache-control': 'no-store' }
 
 const json = (body: unknown, status: number) => Response.json(body, { status, headers: NO_STORE })
 
+// Forward only validated fields so the upstream cannot see anything we did not check.
+const pick = (call: unknown) => {
+  const { jsonrpc, id, method, params } = call as Record<string, unknown>
+  return { jsonrpc, id, method, params }
+}
+
 export async function POST(request: Request): Promise<Response> {
   const env = getServerEnv()
   if (!env) return json({ error: 'not_configured' }, 503)
 
-  const declared = Number(request.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return json({ error: 'too_large' }, 413)
-  const text = await request.text()
-  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return json({ error: 'too_large' }, 413)
+  const text = await readCappedBody(request, MAX_BODY_BYTES)
+  if (text === null) return json({ error: 'too_large' }, 413)
 
   let payload: unknown
   try {
@@ -30,7 +35,7 @@ export async function POST(request: Request): Promise<Response> {
     upstream = await fetch(env.HELIUS_RPC_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: text,
+      body: JSON.stringify(Array.isArray(payload) ? payload.map(pick) : pick(payload)),
     })
   } catch {
     return json({ error: 'upstream_unreachable' }, 502)

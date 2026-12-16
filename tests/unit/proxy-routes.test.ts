@@ -65,6 +65,50 @@ describe('POST /api/sol/rpc', () => {
   })
 })
 
+const streamed = (size: number, url: string) =>
+  new Request(url, {
+    method: 'POST',
+    body: new ReadableStream({
+      start(c) {
+        c.enqueue(new Uint8Array(size).fill(97))
+        c.close()
+      },
+    }),
+    duplex: 'half',
+  } as RequestInit)
+
+describe('hardening', () => {
+  it('forwards only validated fields for duplicate-key bodies', async () => {
+    fetchMock.mockResolvedValue(new Response('{}', { status: 200 }))
+    const raw = '{"method":"requestAirdrop","method":"getBalance","id":1,"jsonrpc":"2.0","params":[],"extra":1}'
+    await rpcPost(rpcReq(raw))
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(sent).toEqual({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [] })
+  })
+  it('keeps batches as arrays', async () => {
+    fetchMock.mockResolvedValue(new Response('[]', { status: 200 }))
+    const call = { jsonrpc: '2.0', id: 1, method: 'getBalance', params: [], x: 1 }
+    await rpcPost(rpcReq(JSON.stringify([call])))
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual([{ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [] }])
+  })
+  it('caps streamed RPC bodies without content-length', async () => {
+    const res = await rpcPost(streamed(65_537, 'http://localhost/api/sol/rpc'))
+    expect(res.status).toBe(413)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('caps streamed Jupiter POST bodies', async () => {
+    const res = await jupPost(streamed(16_385, 'http://localhost/api/jup/swap/v2/execute'), ctx('swap', 'v2', 'execute'))
+    expect(res.status).toBe(413)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('does not cache non-ok Jupiter responses', async () => {
+    fetchMock.mockResolvedValue(new Response('{}', { status: 429, headers: { 'retry-after': '3' } }))
+    const res = await jupGet(new Request('http://localhost/api/jup/price/v3?ids=a'), ctx('price', 'v3'))
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    expect(res.headers.get('retry-after')).toBe('3')
+  })
+})
+
 describe('/api/jup/*', () => {
   it('proxies GET with server key, query string and cache header', async () => {
     fetchMock.mockResolvedValue(new Response('{"a":1}', { status: 200, headers: { 'content-type': 'application/json' } }))

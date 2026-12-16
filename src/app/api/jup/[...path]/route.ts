@@ -1,6 +1,8 @@
 import { matchJupRoute } from '@/server/allowlist'
 import { getServerEnv } from '@/server/env'
+import { readCappedBody } from '@/server/read-capped-body'
 
+const MAX_POST_BYTES = 16_384
 const UPSTREAM = 'https://api.jup.ag/'
 
 type Ctx = { params: Promise<{ path: string[] }> }
@@ -17,7 +19,9 @@ async function proxy(request: Request, { params }: Ctx): Promise<Response> {
   const init: RequestInit = { method: request.method, headers }
   if (request.method === 'POST') {
     headers['content-type'] = 'application/json'
-    init.body = await request.text()
+    const body = await readCappedBody(request, MAX_POST_BYTES)
+    if (body === null) return Response.json({ error: 'too_large' }, { status: 413, headers: { 'cache-control': 'no-store' } })
+    init.body = body
   }
 
   let upstream: Response
@@ -28,7 +32,7 @@ async function proxy(request: Request, { params }: Ctx): Promise<Response> {
   }
 
   const out: Record<string, string> = {
-    'cache-control': route.cacheSeconds > 0 ? `public, s-maxage=${route.cacheSeconds}` : 'no-store',
+    'cache-control': upstream.ok && route.cacheSeconds > 0 ? `public, s-maxage=${route.cacheSeconds}` : 'no-store',
   }
   const contentType = upstream.headers.get('content-type')
   if (contentType) out['content-type'] = contentType

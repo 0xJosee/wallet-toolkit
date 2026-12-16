@@ -1,3 +1,4 @@
+import bs58 from 'bs58'
 import { STAKE_PROGRAM_ID } from '@/config/constants'
 
 export const SOL_RPC_METHODS: ReadonlySet<string> = new Set([
@@ -28,6 +29,18 @@ type Validation = { ok: true } | { ok: false; reason: string }
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 
+function isStakeOwnerMemcmp(filter: unknown): boolean {
+  if (!isRecord(filter) || !isRecord(filter.memcmp)) return false
+  const { offset, bytes } = filter.memcmp
+  if (offset !== 12 && offset !== 44) return false
+  if (typeof bytes !== 'string') return false
+  try {
+    return bs58.decode(bytes).length === 32
+  } catch {
+    return false
+  }
+}
+
 function validateCall(call: unknown): Validation {
   if (!isRecord(call)) return { ok: false, reason: 'request must be an object' }
   const { method, params } = call
@@ -41,8 +54,10 @@ function validateCall(call: unknown): Validation {
     }
     const config = list[1]
     const filters = isRecord(config) ? config.filters : undefined
-    const hasMemcmp = Array.isArray(filters) && filters.some((f) => isRecord(f) && 'memcmp' in f)
-    if (!hasMemcmp) return { ok: false, reason: 'getProgramAccounts requires a memcmp filter' }
+    const hasOwnerFilter = Array.isArray(filters) && filters.some(isStakeOwnerMemcmp)
+    if (!hasOwnerFilter) {
+      return { ok: false, reason: 'getProgramAccounts requires a memcmp filter on a stake authority' }
+    }
   }
   return { ok: true }
 }

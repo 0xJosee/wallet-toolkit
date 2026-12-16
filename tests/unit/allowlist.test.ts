@@ -25,7 +25,13 @@ describe('validateRpcPayload', () => {
     expect(validateRpcPayload([rpc('getBalance'), rpc('requestAirdrop')]).ok).toBe(false)
   })
   it('restricts getProgramAccounts to the stake program with a memcmp filter', () => {
-    const memcmp = { filters: [{ memcmp: { offset: 44, bytes: 'x' } }] }
+    const key = 'So11111111111111111111111111111111111111112'
+    const memcmp = { filters: [{ memcmp: { offset: 44, bytes: key } }] }
+    const at = (offset: number, bytes: unknown) => rpc('getProgramAccounts', [STAKE_PROGRAM_ID, { filters: [{ memcmp: { offset, bytes } }] }])
+    expect(validateRpcPayload(at(12, key)).ok).toBe(true)
+    expect(validateRpcPayload(at(0, key)).ok).toBe(false)
+    expect(validateRpcPayload(at(44, 'x')).ok).toBe(false)
+    expect(validateRpcPayload(at(44, 123)).ok).toBe(false)
     expect(validateRpcPayload(rpc('getProgramAccounts', [STAKE_PROGRAM_ID, memcmp])).ok).toBe(true)
     expect(validateRpcPayload(rpc('getProgramAccounts', ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', {}])).ok).toBe(false)
     expect(validateRpcPayload(rpc('getProgramAccounts', [STAKE_PROGRAM_ID, {}])).ok).toBe(false)
