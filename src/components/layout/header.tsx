@@ -1,3 +1,4 @@
+import { SettingsButton } from '@/components/settings/settings-dialog'
 import { PORTFOLIO_URL } from '@/config/constants'
 import { t } from '@/lib/i18n'
 import { ThemeToggle } from './theme-toggle'
@@ -20,10 +21,7 @@ export function Header() {
             {t('header.repo')}
           </a>
         ) : null}
-        {/* Placeholder: settings panel arrives in a later task. */}
-        <button type="button" className="text-ink-muted hover:text-brand cursor-pointer transition-colors">
-          {t('header.settings')}
-        </button>
+        <SettingsButton />
         <ThemeToggle />
       </nav>
     </header>

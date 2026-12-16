@@ -1,0 +1,34 @@
+'use client'
+
+import { useWallet } from '@solana/wallet-adapter-react'
+import { WalletMultiButton } from '@solana/wallet-adapter-react-ui'
+import { t } from '@/lib/i18n'
+
+const BUTTON_STYLE: React.CSSProperties = {
+  backgroundColor: 'var(--ink)',
+  color: 'var(--paper)',
+  fontFamily: 'var(--font-plex-mono)',
+  fontSize: '13px',
+  height: '40px',
+  borderRadius: '6px',
+}
+
+/** Wallet-adapter connection; the connected address is scanned like any other. */
+export function ConnectedPanel({ scanError }: { scanError?: string }) {
+  const { publicKey } = useWallet()
+  const address = publicKey?.toBase58()
+
+  return (
+    <section className="space-y-4">
+      <p className="text-ink-muted max-w-[60ch]">{t('connected.intro')}</p>
+      <WalletMultiButton style={BUTTON_STYLE} />
+      {address ? (
+        <p data-testid={`wallet-${address}`} className="font-mono text-[13px] break-all">
+          <span className="text-ink-muted">{t('connected.address')}: </span>
+          {address}
+        </p>
+      ) : null}
+      {scanError ? <p className="text-brand text-sm">{t('wallets.scanFailed')}</p> : null}
+    </section>
+  )
+}

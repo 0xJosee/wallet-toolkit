@@ -20,3 +20,5 @@ export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 export const STAKE_PROGRAM_ID = 'Stake11111111111111111111111111111111111111'
 
 export const PORTFOLIO_URL = 'https://0xjosee.dev'
+/** Placeholder until the public repository exists (confirmed in Task 15). */
+export const REPO_URL = 'https://github.com/0xjosee/wallet-toolkit'
