@@ -144,6 +144,18 @@ const b64 = (d: Uint8Array) => Buffer.from(d).toString('base64')
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 const SYSTEM = '11111111111111111111111111111111'
 
+/** The order's quoted output, in output-mint base units. */
+const OUT = BigInt(orderFixture.outAmount)
+/** The owner's USDC and wSOL associated token accounts (classic Token program). */
+const USDC_ATA = getAssociatedTokenAddressSync(new PublicKey(USDC_MINT), owner).toBase58()
+const WSOL_ATA = getAssociatedTokenAddressSync(new PublicKey(WSOL_MINT), owner).toBase58()
+/** A user token account of `mint` holding `amount`. */
+const userTok = (mint: string, amount: bigint, lamports = 2_039_280): Acct => ({
+  lamports,
+  data: tokenData({ mint: new PublicKey(mint).toBytes(), amount }),
+  owner: TOKEN_PROGRAM,
+})
+
 function encodeTable(t: AddressLookupTableAccount): Uint8Array {
   const out = new Uint8Array(56 + 32 * t.state.addresses.length)
   const v = new DataView(out.buffer)
@@ -174,9 +186,16 @@ function fakeConn(
           { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM },
         ]
       : o.post
-  const preMap: Record<string, Acct> = { [owner.toBase58()]: pre[0], [TOKEN_ACCOUNT]: pre[1], ...o.extraPre }
+  // By default the owner already holds an empty USDC account and a USDC sale pays exactly the quote
+  // into it, so proceeds are honest unless a test says otherwise (a null entry removes an account).
+  const preMap: Record<string, Acct> = {
+    [owner.toBase58()]: pre[0],
+    [TOKEN_ACCOUNT]: pre[1],
+    [USDC_ATA]: userTok(USDC_MINT, 0n),
+    ...o.extraPre,
+  }
   const postMap: Record<string, Acct> | null = post
-    ? { [owner.toBase58()]: post[0], [TOKEN_ACCOUNT]: post[1], ...o.extraPost }
+    ? { [owner.toBase58()]: post[0], [TOKEN_ACCOUNT]: post[1], [USDC_ATA]: userTok(USDC_MINT, OUT), ...o.extraPost }
     : null
   const simulateTransaction = vi.fn(
     async (_tx: VersionedTransaction, cfg?: { accounts?: { addresses: string[] } }) => ({
@@ -194,13 +213,13 @@ function fakeConn(
       },
     }),
   )
-  const getMultipleAccountsInfo = vi.fn(async (keys: Array<{ toBase58(): string }>, _c?: unknown) =>
+  const getMultipleAccountsInfo = vi.fn(async (...[keys]: [keys: Array<{ toBase58(): string }>, commitment?: unknown]) =>
     keys.map((k) => {
       const x = preMap[k.toBase58()]
       return x ? { lamports: x.lamports, data: x.data, owner: new PublicKey(x.owner ?? SYSTEM) } : null
     }),
   )
-  const getAccountInfo = vi.fn(async (key: PublicKey, _c?: unknown) => {
+  const getAccountInfo = vi.fn(async (...[key]: [key: PublicKey, commitment?: unknown]) => {
     const t = o.tables?.find((x) => x.key.equals(key))
     if (t) return { lamports: 1, data: encodeTable(t), owner: new PublicKey('AddressLookupTab1e1111111111111111111111111') }
     const x = o.extraPre?.[key.toBase58()]
@@ -274,11 +293,11 @@ describe('quoteSells', () => {
     const soldPost = { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM }
     // Gasless: the payer covers the fee, so the owner's SOL is unchanged.
     const { conn } = fakeConn(null, { post: [{ lamports: 1_000_000_000, data: new Uint8Array(0) }, soldPost] })
-    const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, conn, [req()], WSOL_MINT, null)
+    const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, conn, [req()], USDC_MINT, null)
     expect((g as PlannedTx).estFeeLamports).toBe(0n)
     const plain = order({ transaction: makeTx(owner) })
     const paid5000 = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5000, data: new Uint8Array(0) }, soldPost] })
-    const [n] = await quoteSells(fakeJup(async () => plain).jup, paid5000.conn, [req()], WSOL_MINT, null)
+    const [n] = await quoteSells(fakeJup(async () => plain).jup, paid5000.conn, [req()], USDC_MINT, null)
     expect((n as PlannedTx).estFeeLamports).toBe(5000n)
   })
 
@@ -289,8 +308,8 @@ describe('quoteSells', () => {
     })
     const { conn } = fakeConn()
     const bad = req(MINT, { rawAmount: 0n })
-    const same = req(WSOL_MINT)
-    const out = await quoteSells(jup, conn, [req(), req(MINT2), bad, same], WSOL_MINT, null)
+    const same = req(USDC_MINT)
+    const out = await quoteSells(jup, conn, [req(), req(MINT2), bad, same], USDC_MINT, null)
     expect((out[0] as PlannedTx).via).toBe('jupiter')
     expect(out[1]).toEqual({ req: req(MINT2), error: 'order_failed' })
     expect(out[2]).toEqual({ req: bad, error: 'invalid_request' })
@@ -300,7 +319,7 @@ describe('quoteSells', () => {
 
   it('never leaks Jupiter error text into the result', async () => {
     const { conn } = fakeConn()
-    const [r] = await quoteSells(fakeJup(async () => Promise.reject(new Error('secret upstream text'))).jup, conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(fakeJup(async () => Promise.reject(new Error('secret upstream text'))).jup, conn, [req()], USDC_MINT, null)
     expect(r).toMatchObject({ error: 'order_failed' })
   })
 
@@ -316,14 +335,14 @@ describe('quoteSells', () => {
     const t2 = Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
     expect(tx).not.toBe(t2)
     const { conn } = fakeConn()
-    const [r] = await quoteSells(fakeJup(async () => order({ transaction: t2 })).jup, conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(fakeJup(async () => order({ transaction: t2 })).jup, conn, [req()], USDC_MINT, null)
     expect(r).toMatchObject({ error: 'order_invalid' })
   })
 
   it('stamps orderFetchedAt when the order arrives, before simulation', async () => {
     const { conn, simulateTransaction } = fakeConn()
     const now = () => (simulateTransaction.mock.calls.length > 0 ? 99 : 10)
-    const [r] = await quoteSells(fakeJup(async () => order()).jup, conn, [req()], WSOL_MINT, null, now)
+    const [r] = await quoteSells(fakeJup(async () => order()).jup, conn, [req()], USDC_MINT, null, now)
     expect((r as PlannedTx).orderFetchedAt).toBe(10)
   })
 
@@ -331,28 +350,28 @@ describe('quoteSells', () => {
     const other = Keypair.generate().publicKey
     const { jup } = fakeJup(async () => order({ transaction: makeTx(other) }))
     const { conn, simulateTransaction } = fakeConn()
-    const [r] = await quoteSells(jup, conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(jup, conn, [req()], USDC_MINT, null)
     expect(r).toMatchObject({ error: 'order_invalid' })
     expect(simulateTransaction).not.toHaveBeenCalled()
   })
 
   it('rejects an order that sells a different amount, or an undecodable transaction', async () => {
     const { conn } = fakeConn()
-    const [a] = await quoteSells(fakeJup(async () => order({ inAmount: '999999' })).jup, conn, [req()], WSOL_MINT, null)
+    const [a] = await quoteSells(fakeJup(async () => order({ inAmount: '999999' })).jup, conn, [req()], USDC_MINT, null)
     expect(a).toMatchObject({ error: 'order_invalid' })
-    const [b] = await quoteSells(fakeJup(async () => order({ transaction: 'AAAA' })).jup, conn, [req()], WSOL_MINT, null)
+    const [b] = await quoteSells(fakeJup(async () => order({ transaction: 'AAAA' })).jup, conn, [req()], USDC_MINT, null)
     expect(b).toMatchObject({ error: 'order_invalid' })
   })
 
   it('reports a quote-only order (no transaction) as order_unavailable', async () => {
     const { jup } = fakeJup(async () => order({ transaction: quoteOnlyFixture.transaction ?? '' }))
-    const [r] = await quoteSells(jup, fakeConn().conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(jup, fakeConn().conn, [req()], USDC_MINT, null)
     expect(r).toMatchObject({ error: 'order_unavailable' })
   })
 
   describe('post-state safety', () => {
     const unsafe = async (c: ReturnType<typeof fakeConn>) => {
-      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], USDC_MINT, null)
       expect(r).toEqual({ req: req(), error: 'order_unsafe' })
     }
     const ownerAcct = (lamports: number): Acct => ({ lamports, data: new Uint8Array(0) })
@@ -364,7 +383,7 @@ describe('quoteSells', () => {
     it('allows a SOL decrease of exactly the fee and any increase', async () => {
       for (const l of [1_000_000_000 - 5200, 2_000_000_000]) {
         const c = fakeConn(null, { post: [ownerAcct(l), tokAcct(tokenData({ amount: 4_000_000n }))] })
-        const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+        const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], USDC_MINT, null)
         expect((r as PlannedTx).via).toBe('jupiter')
       }
     })
@@ -394,7 +413,7 @@ describe('quoteSells', () => {
     })
     it('does not check post-state when the simulation failed', async () => {
       const c = fakeConn({ InstructionError: [0, 'Custom'] }, { post: null })
-      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], USDC_MINT, null)
       expect((r as PlannedTx).simulation.ok).toBe(false)
     })
   })
@@ -405,7 +424,7 @@ describe('quoteSells', () => {
     const other = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d, owner: TOKEN_PROGRAM })
     const base = tokenData({ amount: 7n })
     const run = async (c: ReturnType<typeof fakeConn>, tx: string) =>
-      (await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], WSOL_MINT, null))[0]
+      (await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], USDC_MINT, null))[0]
 
     function lookupConn(post: Acct, extraPre: Record<string, Acct> = {}) {
       const { tx, table } = makeLookupTx([OTHER_TOK])
@@ -429,10 +448,11 @@ describe('quoteSells', () => {
       const { c, tx } = lookupConn(null)
       expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
     })
-    it('accepts an increase on another owner token account (the output account)', async () => {
+    it('accepts an increase on another owner token account', async () => {
       const { c, tx } = lookupConn(other(tokenData({ amount: 900n })))
       expect((await run(c, tx) as PlannedTx).via).toBe('jupiter')
-      expect(c.getMultipleAccountsInfo.mock.calls[0][0]).toHaveLength(3)
+      // Owner, sold account, the account behind the lookup table, and the owner's output ATA.
+      expect(c.getMultipleAccountsInfo.mock.calls[0][0]).toHaveLength(4)
     })
     const STAKE = 'Stake11111111111111111111111111111111111111'
     const withKey = (key: PublicKey, extra = 0) => {
@@ -525,7 +545,7 @@ describe('quoteSells', () => {
       const alloc = mkOwner({ lamports: 1_000_000_000 - 5200, data: new Uint8Array(10), owner: SYSTEM })
       expect(await run(alloc, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
       const none = fakeConn(null, { pre: [null, other(tokenData({ amount: 5_000_000n }))], post: [{ lamports: 1, data: new Uint8Array(0), owner: TOKEN_PROGRAM }, sold()] })
-      const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, none.conn, [req()], WSOL_MINT, null)
+      const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, none.conn, [req()], USDC_MINT, null)
       expect(g).toEqual({ req: req(), error: 'order_unsafe' })
     })
     it('rejects a sold token account moved to another program owner or with delegatedAmount changed', async () => {
@@ -551,13 +571,13 @@ describe('quoteSells', () => {
       const c = fakeConn()
       const { jup, getOrder } = fakeJup(async () => order())
       const bad = req(MINT, { tokenAccount: owner.toBase58() })
-      expect((await quoteSells(jup, c.conn, [bad], WSOL_MINT, null))[0]).toEqual({ req: bad, error: 'invalid_request' })
+      expect((await quoteSells(jup, c.conn, [bad], USDC_MINT, null))[0]).toEqual({ req: bad, error: 'invalid_request' })
       expect(getOrder).not.toHaveBeenCalled()
     })
     it('rejects a priority price without a compute-unit limit before simulating', async () => {
       const c = fakeConn()
       const tx = makeTx(owner, { price: 5_000_000 })
-      const [r] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], WSOL_MINT, null)
+      const [r] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], USDC_MINT, null)
       expect(r).toEqual({ req: req(), error: 'order_unsafe' })
       expect(c.simulateTransaction).not.toHaveBeenCalled()
     })
@@ -565,7 +585,7 @@ describe('quoteSells', () => {
       // The runtime clamps the limit to 1_400_000: 5000 + ceil(2000 * 1_400_000 / 1e6) = 7800.
       const tx = makeTx(owner, { price: 2000, limit: 4_294_967_295 })
       const withDrop = (drop: number) => fakeConn(null, { post: [{ lamports: 1_000_000_000 - drop, data: new Uint8Array(0) }, sold()] })
-      const [a] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, withDrop(7800).conn, [req()], WSOL_MINT, null)
+      const [a] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, withDrop(7800).conn, [req()], USDC_MINT, null)
       expect((a as PlannedTx).estFeeLamports).toBe(7800n)
       // Uncapped, the estimate would be ~8.6M lamports and hide a skim of that size.
       expect(await run(withDrop(7800 + 1_000_000), tx)).toEqual({ req: req(), error: 'order_unsafe' })
@@ -583,7 +603,7 @@ describe('quoteSells', () => {
       /** A user token account of the output mint (USDC), Initialized unless `state` says otherwise. */
       const outTok = (o: { lamports?: number; state?: number; mint?: PublicKey } = {}): Acct => ({
         lamports: o.lamports ?? RENT,
-        data: tokenData({ mint: (o.mint ?? USDC).toBytes(), amount: 900n, state: o.state }),
+        data: tokenData({ mint: (o.mint ?? USDC).toBytes(), amount: OUT, state: o.state }),
         owner: TOKEN_PROGRAM,
       })
       // `addr` (default OTHER_TOK) behind a lookup table with the given pre/post state; the owner goes
@@ -597,7 +617,8 @@ describe('quoteSells', () => {
             { lamports: o.ownerPre ?? START, data: new Uint8Array(0) },
             { lamports: RENT, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM },
           ],
-          extraPre: pre ? { [addr.toBase58()]: pre } : {},
+          // An explicit null keeps `addr` missing before the swap (it may be the default USDC ATA).
+          extraPre: { [addr.toBase58()]: pre },
           extraPost: { [addr.toBase58()]: post },
           post: [{ lamports: ownerPost, data: new Uint8Array(0) }, sold()],
         })
@@ -688,15 +709,17 @@ describe('quoteSells', () => {
         }
       })
       it('plans a gasless sale for a 0-SOL owner whose output ATA the payer creates', async () => {
+        const ata = ataOf(TOKEN_PROGRAM)
         const c = fakeConn(null, {
           pre: [null, { lamports: RENT, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM }],
           post: [null, sold()],
-          extraPost: { [OTHER_TOK.toBase58()]: other(tokenData({ amount: 900n })) },
+          extraPre: { [ata.toBase58()]: null },
+          extraPost: { [ata.toBase58()]: outTok() },
         })
-        const gasless = order({ gasless: true, transaction: makeGaslessTx([OTHER_TOK]) })
-        const [r] = await quoteSells(fakeJup(async () => gasless).jup, c.conn, [req()], WSOL_MINT, null)
+        const gasless = order({ gasless: true, transaction: makeGaslessTx([ata]) })
+        const [r] = await quoteSells(fakeJup(async () => gasless).jup, c.conn, [req()], USDC_MINT, null)
         expect((r as PlannedTx).estFeeLamports).toBe(0n)
-        expect(c.simulateTransaction.mock.calls[0][1]?.accounts?.addresses).toContain(OTHER_TOK.toBase58())
+        expect(c.simulateTransaction.mock.calls[0][1]?.accounts?.addresses).toContain(ata.toBase58())
       })
     })
 
@@ -776,24 +799,153 @@ describe('quoteSells', () => {
         pre: [null, { lamports: 2_039_280, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM }],
         post: [null, sold()],
       })
-      const r = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, c.conn, [req()], WSOL_MINT, null)
+      const r = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, c.conn, [req()], USDC_MINT, null)
       expect((r[0] as PlannedTx).estFeeLamports).toBe(0n)
     })
     it('ignores gasless when the owner is the fee payer, and caps the fee', async () => {
       const c = fakeConn()
-      const [a] = await quoteSells(fakeJup(async () => order({ gasless: true })).jup, c.conn, [req()], WSOL_MINT, null)
+      const [a] = await quoteSells(fakeJup(async () => order({ gasless: true })).jup, c.conn, [req()], USDC_MINT, null)
       expect((a as PlannedTx).estFeeLamports).toBe(5200n)
       // 5000 base + 10_000_000_000 micro-lamports/CU * 1_400_000 CU / 1e6 = 14_000_000_000 lamports
       const hostile = makeTx(owner, { price: 10_000_000_000, limit: 1_400_000 })
-      const [b] = await quoteSells(fakeJup(async () => order({ transaction: hostile })).jup, c.conn, [req()], WSOL_MINT, null)
+      const [b] = await quoteSells(fakeJup(async () => order({ transaction: hostile })).jup, c.conn, [req()], USDC_MINT, null)
       expect(b).toEqual({ req: req(), error: 'order_unsafe' })
       expect(MAX_SELL_FEE_LAMPORTS).toBe(10_000_000n)
     })
   })
 
+  describe('sale proceeds', () => {
+    const START = 1_000_000_000
+    const FEE = 5200
+    const RENT = 2_039_280
+    const unsafeResult = { req: req(), error: 'order_unsafe' }
+    const soldPost = (): Acct => ({ lamports: RENT, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM })
+    const ownerAt = (lamports: number): Acct => ({ lamports, data: new Uint8Array(0) })
+    /** Quotes `outAmount` (default the fixture's) and sells into `outputMint` with the given simulated state. */
+    const sell = async (
+      outputMint: string,
+      o: Parameters<typeof fakeConn>[1],
+      ord: Partial<JupOrder> = {},
+    ) => {
+      const c = fakeConn(null, o)
+      const [r] = await quoteSells(fakeJup(async () => order(ord)).jup, c.conn, [req()], outputMint, null)
+      return { r, c }
+    }
+    const ok = (r: unknown) => expect((r as PlannedTx).via).toBe('jupiter')
+
+    describe('USDC output: the owner USDC account must gain at least 97 % of the quote', () => {
+      const usdcGain = (amount: bigint, preAmount: bigint | null = 0n) => ({
+        extraPre: { [USDC_ATA]: preAmount === null ? null : userTok(USDC_MINT, preAmount) },
+        extraPost: { [USDC_ATA]: userTok(USDC_MINT, (preAmount ?? 0n) + amount) },
+      })
+
+      it('accepts honest proceeds, and reads the USDC account before and after even when it is not writable', async () => {
+        const { r, c } = await sell(USDC_MINT, usdcGain(OUT, 7n))
+        ok(r)
+        // order() writes only the owner and a random account: the USDC account is fetched anyway.
+        expect(c.getMultipleAccountsInfo.mock.calls[0][0].map((k) => k.toBase58())).toContain(USDC_ATA)
+        expect(c.simulateTransaction.mock.calls[0][1]?.accounts?.addresses).toContain(USDC_ATA)
+      })
+      it('counts a USDC account missing before the swap as 0', async () => {
+        const { r } = await sell(USDC_MINT, usdcGain(OUT, null))
+        ok(r)
+      })
+      it('refuses 96 % of the quote, accepts 97 % and 97.5 %', async () => {
+        const quote = { outAmount: '1000000' }
+        expect((await sell(USDC_MINT, usdcGain(960_000n), quote)).r).toEqual(unsafeResult)
+        expect((await sell(USDC_MINT, usdcGain(969_999n), quote)).r).toEqual(unsafeResult)
+        ok((await sell(USDC_MINT, usdcGain(970_000n), quote)).r)
+        ok((await sell(USDC_MINT, usdcGain(975_000n), quote)).r)
+      })
+      it('refuses a sale that pays nothing, or whose USDC account is missing or unreadable after it', async () => {
+        expect((await sell(USDC_MINT, usdcGain(0n))).r).toEqual(unsafeResult)
+        expect((await sell(USDC_MINT, { extraPre: { [USDC_ATA]: null }, extraPost: { [USDC_ATA]: null } })).r).toEqual(unsafeResult)
+        const wrongMint = userTok(Keypair.generate().publicKey.toBase58(), OUT)
+        expect((await sell(USDC_MINT, { extraPre: { [USDC_ATA]: null }, extraPost: { [USDC_ATA]: wrongMint } })).r).toEqual(unsafeResult)
+        const notToken: Acct = { lamports: RENT, data: new Uint8Array(165), owner: Keypair.generate().publicKey.toBase58() }
+        expect((await sell(USDC_MINT, { extraPre: { [USDC_ATA]: null }, extraPost: { [USDC_ATA]: notToken } })).r).toEqual(unsafeResult)
+      })
+      it('refuses an order whose quoted output is not a whole number', async () => {
+        for (const outAmount of ['', 'undefined', '1e6', '-5', '1.5']) {
+          expect((await sell(USDC_MINT, {}, { outAmount })).r).toEqual(unsafeResult)
+        }
+      })
+    })
+
+    describe('SOL output: owner lamports gained + fee + new output-account rent + wSOL gained', () => {
+      it('accepts honest proceeds paid out as SOL (the wSOL account opened and closed in the swap)', async () => {
+        const { r } = await sell(WSOL_MINT, { post: [ownerAt(START - FEE + Number(OUT)), soldPost()] })
+        ok(r)
+      })
+      it('refuses 96 % of the quote, accepts exactly 97 % and 97.5 %, counting the fee the owner paid', async () => {
+        // The owner's SOL rises by the payout minus the 5200-lamport fee; without the fee term the
+        // exact-97 % case would read as 96.48 %.
+        const quote = { outAmount: '1000000' }
+        const paid = (lamports: number) => sell(WSOL_MINT, { post: [ownerAt(START - FEE + lamports), soldPost()] }, quote)
+        expect((await paid(960_000)).r).toEqual(unsafeResult)
+        expect((await paid(969_999)).r).toEqual(unsafeResult)
+        ok((await paid(970_000)).r)
+        ok((await paid(975_000)).r)
+      })
+      it('refuses a sale whose SOL proceeds do not cover the fee', async () => {
+        // The owner only pays the fee: proceeds are 0.
+        expect((await sell(WSOL_MINT, { post: [ownerAt(START - FEE), soldPost()] })).r).toEqual(unsafeResult)
+      })
+      it('accepts proceeds that land in an existing wSOL account', async () => {
+        const { r } = await sell(WSOL_MINT, {
+          post: [ownerAt(START - FEE), soldPost()],
+          extraPre: { [WSOL_ATA]: userTok(WSOL_MINT, 5n) },
+          extraPost: { [WSOL_ATA]: userTok(WSOL_MINT, 5n + OUT, RENT + Number(OUT)) },
+        })
+        ok(r)
+      })
+      it('refuses too little landing in an existing wSOL account', async () => {
+        const { r } = await sell(WSOL_MINT, {
+          post: [ownerAt(START - FEE), soldPost()],
+          extraPre: { [WSOL_ATA]: userTok(WSOL_MINT, 5n) },
+          extraPost: { [WSOL_ATA]: userTok(WSOL_MINT, 5n + (OUT * 96n) / 100n) },
+        })
+        expect(r).toEqual(unsafeResult)
+      })
+      it('credits the rent the owner paid for a new wSOL account left open with the proceeds', async () => {
+        // The owner pays the fee and the new account's rent; the proceeds stay wrapped in it.
+        const left = (wsol: bigint) =>
+          sell(WSOL_MINT, {
+            post: [ownerAt(START - FEE - RENT), soldPost()],
+            extraPost: { [WSOL_ATA]: userTok(WSOL_MINT, wsol, RENT + Number(wsol)) },
+          })
+        ok((await left(OUT)).r)
+        expect((await left((OUT * 96n) / 100n)).r).toEqual(unsafeResult)
+      })
+      it('refuses an unreadable wSOL account after the swap', async () => {
+        const { r } = await sell(WSOL_MINT, {
+          post: [ownerAt(START - FEE + Number(OUT)), soldPost()],
+          extraPost: { [WSOL_ATA]: userTok(Keypair.generate().publicKey.toBase58(), 0n) },
+        })
+        expect(r).toEqual(unsafeResult)
+      })
+      it('handles a gasless order: no fee is added for the owner', async () => {
+        // makeGaslessTx has two signatures, so a wrongly added fee would be 10 000 lamports.
+        const quote = { outAmount: '100000', gasless: true, transaction: makeGaslessTx() }
+        const gasless = (gain: number) =>
+          sell(WSOL_MINT, { pre: [null, { lamports: RENT, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM }], post: [ownerAt(gain), soldPost()] }, quote)
+        const paid = await gasless(97_000)
+        ok(paid.r)
+        expect((paid.r as PlannedTx).estFeeLamports).toBe(0n)
+        expect((await gasless(96_999)).r).toEqual(unsafeResult)
+      })
+    })
+
+    it('does not look at proceeds when the simulation failed', async () => {
+      const c = fakeConn({ InstructionError: [0, 'Custom'] }, { post: [ownerAt(START - FEE), soldPost()] })
+      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+      expect((r as PlannedTx).simulation.ok).toBe(false)
+    })
+  })
+
   it('keeps a plan with a failed simulation instead of converting it to an error', async () => {
     const { jup } = fakeJup(async () => order())
-    const [r] = await quoteSells(jup, fakeConn({ InstructionError: [0, 'Custom'] }).conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(jup, fakeConn({ InstructionError: [0, 'Custom'] }).conn, [req()], USDC_MINT, null)
     const plan = r as PlannedTx
     expect(plan.via).toBe('jupiter')
     expect(plan.simulation).toMatchObject({ ok: false, logs: ['log'] })

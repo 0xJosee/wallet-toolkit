@@ -6,7 +6,7 @@ import {
   type Connection,
 } from '@solana/web3.js'
 import { getAssociatedTokenAddressSync } from '@solana/spl-token'
-import { ORDER_MAX_AGE_MS, SELL_CHUNK } from '@/config/constants'
+import { ORDER_MAX_AGE_MS, SELL_CHUNK, WSOL_MINT } from '@/config/constants'
 import type { JupiterClient, JupOrder } from '@/solana/jupiter'
 import { en } from '@/lib/i18n'
 import { simulateTxWithState } from '@/solana/tx/build'
@@ -37,6 +37,8 @@ const SYSTEM_PROGRAM = '11111111111111111111111111111111'
 const ADDRESS_LOOKUP_TABLE_PROGRAM = 'AddressLookupTab1e1111111111111111111111111'
 /** The runtime clamps any requested compute-unit limit to this. */
 const MAX_COMPUTE_UNIT_LIMIT = 1_400_000n
+/** The simulated proceeds must reach this share (in percent) of the quoted outAmount. */
+const MIN_PROCEEDS_PCT = 97n
 
 const SELL_ERR = {
   invalid_request: en['sell.err.invalid_request'],
@@ -116,7 +118,7 @@ const sameBytes = (a: Uint8Array, b: Uint8Array, from: number, to: number) => {
   return true
 }
 const TOKEN_LAYOUT_LEN = 165
-/** Mint, owner, delegate (COption) and close authority (COption) ranges of a token account. */
+/** The amount (u64 LE at 64..72) of a token account. */
 const tokenAmount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength).getBigUint64(64, true)
 /** Everything in a token account except the amount (64..72): mint, owner, delegate, state, delegatedAmount, isNative, closeAuthority. */
 const tokenIdentityKept = (a: Uint8Array, b: Uint8Array) =>
@@ -224,10 +226,11 @@ function outputAtaCredit(addr: string, p: Acct, q: NonNullable<Acct>, owner: str
  *   vote, mints, lookup tables, ...): same program owner, identical data, lamports not lower;
  * - accounts that became user token accounts (created, or not a user token account before: e.g. a
  *   pre-funded address or a token account handed over) have no delegate and no close authority.
- * Not verified: the sale proceeds (what the user receives), the extensions of accounts that became
- * user token accounts, and writable accounts that neither hold the user's pubkey nor end up as user
- * token accounts.
- * `addrs[0]` is the owner and `addrs[1]` the sold token account.
+ * Not verified here: the sale proceeds (checked afterwards by `simulatedProceeds`), the extensions of
+ * accounts that became user token accounts, and writable accounts that neither hold the user's pubkey
+ * nor end up as user token accounts.
+ * `addrs[0]` is the owner and `addrs[1]` the sold token account. On success `out.rentCredit` holds
+ * the rent credited to the owner for a new clean output ATA (the figure the owner SOL rule used).
  */
 function stateSafe(
   addrs: string[],
@@ -237,6 +240,7 @@ function stateSafe(
   estFee: bigint,
   owner: string,
   outputMint: string,
+  out: { rentCredit: bigint },
 ): boolean {
   if (!post) return false
   const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
@@ -288,8 +292,59 @@ function stateSafe(
       if (!q || q.owner !== p.owner || !sameData(p.data, q.data) || q.lamports < p.lamports) return false
     }
   }
+  out.rentCredit = rentCredit
   // The simulated post-state already has the fee deducted, and estFee is the exact runtime fee.
   return lamports(preOwner) - lamports(postOwner) <= estFee + rentCredit
+}
+
+/**
+ * Amount of `mint` the owner holds in `a`, an account at the owner's associated address for `mint`
+ * (classic Token program): 0 when there is no account or only a funded empty System account there,
+ * the amount of an initialized 165-byte Token account of that mint and owner, and null for anything
+ * else (unreadable, so the caller refuses the order).
+ */
+function heldAmount(a: Acct, mint: Uint8Array, owner: Uint8Array): bigint | null {
+  if (!a) return 0n
+  if (a.owner === SYSTEM_PROGRAM && a.data.length === 0) return 0n
+  if (a.owner !== TOKEN_PROGRAM || a.data.length !== TOKEN_LAYOUT_LEN || a.data[108] === 0) return null
+  if (!mint.every((b, j) => a.data[j] === b) || !owner.every((b, j) => a.data[32 + j] === b)) return null
+  return tokenAmount(a.data)
+}
+
+/**
+ * What the owner received in the simulation, in base units of the output mint, or null when a
+ * figure is missing or unreadable. Index 0 of `pre`/`post` is the owner and index `ataIdx` the
+ * owner's associated token account for `outputMint` (classic Token program; both supported outputs,
+ * wSOL and USDC, are classic mints, so any other output fails closed).
+ * - SPL output (USDC): that account's amount after minus before (no account before counts as 0).
+ * - SOL output: owner lamports after minus before, plus `estFee` (0 when a gasless order's payer
+ *   pays it), plus `rentCredit` (rent the owner paid into a new clean output ATA, see `stateSafe`),
+ *   plus what the owner's wSOL account gained when it still exists after the swap.
+ */
+function simulatedProceeds(
+  pre: Acct[],
+  post: Acct[],
+  ataIdx: number,
+  owner: string,
+  outputMint: string,
+  estFee: bigint,
+  rentCredit: bigint,
+): bigint | null {
+  const mintBytes = new PublicKey(outputMint).toBytes()
+  const ownerBytes = new PublicKey(owner).toBytes()
+  const before = heldAmount(pre[ataIdx], mintBytes, ownerBytes)
+  const after = heldAmount(post[ataIdx], mintBytes, ownerBytes)
+  if (before === null || after === null) return null
+  if (outputMint !== WSOL_MINT) return after - before
+  const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
+  const wrapped = post[ataIdx] ? after - before : 0n
+  return lamports(post[0]) - lamports(pre[0]) + estFee + rentCredit + wrapped
+}
+
+/** True when `proceeds` reach MIN_PROCEEDS_PCT of the quoted `outAmount` (a decimal integer string). */
+function coversQuote(proceeds: bigint, outAmount: string): boolean {
+  if (!/^\d+$/.test(outAmount)) return false
+  return proceeds * 100n >= BigInt(outAmount) * MIN_PROCEEDS_PCT
 }
 
 /**
@@ -336,9 +391,12 @@ async function quoteOne(
   now: () => number,
 ): Promise<SellQuote> {
   if (req.rawAmount <= 0n || req.mint === outputMint || req.owner === req.tokenAccount) return { req, error: 'invalid_request' }
+  // Where the proceeds land: the owner's associated token account for the output mint (for SOL, the
+  // wSOL account). It is read before and after the simulation even when the order does not write it.
+  let outputAta: string
   try {
-    new PublicKey(req.owner)
     new PublicKey(req.tokenAccount)
+    outputAta = getAssociatedTokenAddressSync(new PublicKey(outputMint), new PublicKey(req.owner), true).toBase58()
   } catch {
     return { req, error: 'invalid_request' }
   }
@@ -372,7 +430,7 @@ async function quoteOne(
   try {
     const writable = await writableAccounts(conn, tx)
     if (!writable || writable.length > MAX_WRITABLE_ACCOUNTS) return { req, error: 'order_unsafe' }
-    addrs = [...new Set([req.owner, req.tokenAccount, ...writable])]
+    addrs = [...new Set([req.owner, req.tokenAccount, ...writable, outputAta])]
     pre = []
     for (let i = 0; i < addrs.length; i += ACCOUNTS_PER_CALL) {
       const part = await conn.getMultipleAccountsInfo(
@@ -391,8 +449,23 @@ async function quoteOne(
     replaceRecentBlockhash: false,
     addresses: addrs,
   })
-  if (simulation.ok && !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner, outputMint)) {
-    return { req, error: 'order_unsafe' }
+  if (simulation.ok) {
+    const credit = { rentCredit: 0n }
+    if (!accounts || !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner, outputMint, credit)) {
+      return { req, error: 'order_unsafe' }
+    }
+    // What the user receives must be close to what the preview shows ("Expected ..."): imported keys
+    // sign without a wallet preview, so this is the only guard against an order that pays too little.
+    const proceeds = simulatedProceeds(
+      pre,
+      accounts,
+      addrs.indexOf(outputAta),
+      req.owner,
+      outputMint,
+      estFeeLamports,
+      credit.rentCredit,
+    )
+    if (proceeds === null || !coversQuote(proceeds, order.outAmount)) return { req, error: 'order_unsafe' }
   }
   const action: Action = {
     kind: 'sell',

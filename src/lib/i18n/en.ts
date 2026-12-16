@@ -29,7 +29,8 @@ export const en = {
   'sell.err.order_failed': 'Could not get a swap order for this token. It may have no route. Try again later.',
   'sell.err.order_unavailable': 'No swap could be prepared for this token, for example because the balance is too low.',
   'sell.err.order_invalid': 'The swap order did not match this sale, so it was discarded.',
-  'sell.err.order_unsafe': 'The swap order would change more than the intended sale, so it was discarded.',
+  'sell.err.order_unsafe':
+    'The swap order would change more than the intended sale, or pay out less than quoted, so it was discarded.',
   'sell.err.price_moved': 'Price moved more than 1% since review. Review again to see the new price.',
 
   'workspace.loading': 'Loading the toolkit…',
