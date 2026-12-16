@@ -73,7 +73,7 @@ Copy `.env.example` to `.env.local` and fill in your own values.
 | --- | --- | --- |
 | `HELIUS_RPC_URL` | server | Helius RPC URL (including its API key) used by `/api/sol/rpc`. |
 | `JUPITER_API_KEY` | server | Jupiter API key used by `/api/jup/*`. |
-| `NEXT_PUBLIC_REPO_URL` | public | Link to the source repository shown in the UI. |
+| `NEXT_PUBLIC_REPO_URL` | public | Source repository linked in the header and next to the private-key field. Only an `https://github.com/...` URL is used; when it is unset or anything else, no source link is shown. Inlined at build time. |
 
 If `HELIUS_RPC_URL` or `JUPITER_API_KEY` is missing or invalid, both proxies answer 503.
 

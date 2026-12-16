@@ -5,7 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { fieldClass } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { REPO_URL } from '@/config/constants'
+import { repoUrl } from '@/config/constants'
 import { t } from '@/lib/i18n'
 import type { WalletScan } from '@/solana/scan/types'
 import { useWallets, type WalletEntry } from '@/state/wallets'
@@ -73,6 +73,7 @@ function KeyImport() {
   const [result, setResult] = useState<KeyResult | null>(null)
   const id = useId()
 
+  const repo = repoUrl()
   const importText = (text: string) => setResult(importSecrets(text))
 
   function importField() {
@@ -123,10 +124,15 @@ function KeyImport() {
         </label>
       </div>
       <p className="text-ink-muted text-sm">
-        {t('multi.keys.note')}{' '}
-        <a href={REPO_URL} target="_blank" rel="noreferrer">
-          {t('multi.keys.noteLink')}
-        </a>
+        {t('multi.keys.note')}
+        {repo ? (
+          <>
+            {' '}
+            <a href={repo} target="_blank" rel="noreferrer">
+              {t('multi.keys.noteLink')}
+            </a>
+          </>
+        ) : null}
       </p>
       {result && 'fileError' in result ? (
         <p role="alert" className="text-brand text-sm">

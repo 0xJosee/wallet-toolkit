@@ -20,5 +20,20 @@ export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 export const STAKE_PROGRAM_ID = 'Stake11111111111111111111111111111111111111'
 
 export const PORTFOLIO_URL = 'https://0xjosee.dev'
-/** Placeholder until the public repository exists (confirmed in Task 15). */
-export const REPO_URL = 'https://github.com/0xjosee/wallet-toolkit'
+
+/**
+ * The public source repository: NEXT_PUBLIC_REPO_URL (inlined at build time) when it is an
+ * https://github.com/ URL with a path, else null. Every source link reads it through here and is
+ * hidden when it is null, so the key-import page never links to an unchecked address.
+ */
+export function repoUrl(raw: string | undefined = process.env.NEXT_PUBLIC_REPO_URL): string | null {
+  const value = raw?.trim()
+  if (!value?.startsWith('https://github.com/')) return null
+  try {
+    const u = new URL(value)
+    const plain = u.protocol === 'https:' && u.hostname === 'github.com' && !u.port && !u.username && !u.password
+    return plain && u.pathname.length > 1 ? u.href : null
+  } catch {
+    return null
+  }
+}

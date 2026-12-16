@@ -67,6 +67,14 @@ test('more than 20 wallets requires own RPC', async ({ page }) => {
   await expect(scanButton(page)).toBeEnabled()
 })
 
+test('without NEXT_PUBLIC_REPO_URL no link to github.com is rendered', async ({ page }) => {
+  await openMany(page)
+  await expect(keysField(page)).toBeVisible()
+  await expect(page.getByRole('main')).toContainText('Keys never leave this browser.')
+  await expect(page.locator('a[href*="github.com" i]')).toHaveCount(0)
+  await expect(page.getByText('Code is open source')).toHaveCount(0)
+})
+
 test('page has no seed/recovery phrase wording', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('tab', { name: 'Connected wallet' })).toBeVisible()
