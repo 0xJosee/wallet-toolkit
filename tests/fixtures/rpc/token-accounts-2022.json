@@ -1,0 +1,6 @@
+{ "context": { "slot": 1 }, "value": [
+ { "pubkey": "TokAcct2022", "account": { "lamports": 2157600, "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", "executable": false, "data": { "program": "spl-token-2022", "space": 182, "parsed": { "type": "account", "info": {
+   "isNative": false, "mint": "MintFee", "owner": "11111111111111111111111111111112", "state": "initialized",
+   "tokenAmount": { "amount": "42", "decimals": 9, "uiAmount": 4.2e-8, "uiAmountString": "0.000000042" },
+   "extensions": [ { "extension": "transferFeeAmount", "state": { "withheldAmount": 5 } } ] } } } } }
+] }

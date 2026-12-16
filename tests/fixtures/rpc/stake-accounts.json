@@ -1,0 +1,5 @@
+[ { "pubkey": "StakeA", "account": { "lamports": 3000000000, "data": { "program": "stake", "space": 200, "parsed": { "type": "delegated", "info": {
+   "meta": { "authorized": { "staker": "11111111111111111111111111111112", "withdrawer": "11111111111111111111111111111112" }, "lockup": { "custodian": "11111111111111111111111111111111", "epoch": 0, "unixTimestamp": 0 }, "rentExemptReserve": "2282880" },
+   "stake": { "delegation": { "activationEpoch": "500", "deactivationEpoch": "18446744073709551615", "stake": "2997717120", "voter": "V" } } } } } } },
+  { "pubkey": "StakeB", "account": { "lamports": 1000000, "data": { "program": "stake", "space": 200, "parsed": { "type": "initialized", "info": {
+   "meta": { "authorized": { "staker": "11111111111111111111111111111112", "withdrawer": "11111111111111111111111111111112" }, "lockup": { "custodian": "11111111111111111111111111111111", "epoch": 0, "unixTimestamp": 0 } } } } } } } ]

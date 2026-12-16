@@ -1,0 +1,6 @@
+{ "total": 2, "limit": 1000, "page": 1, "items": [
+ { "id": "NftMint1", "interface": "V1_NFT", "content": { "metadata": { "name": "Cool #1" }, "links": { "image": "https://img/1.png" } },
+   "grouping": [ { "group_key": "collection", "group_value": "CollA", "verified": true } ], "compression": { "compressed": false }, "supply": { "edition_number": null } },
+ { "id": "MintPnft", "interface": "ProgrammableNFT", "content": { "metadata": { "name": "P #2" }, "files": [ { "uri": "https://img/2.png" } ] },
+   "grouping": [], "compression": { "compressed": false } }
+] }
