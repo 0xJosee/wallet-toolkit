@@ -7,10 +7,8 @@ function nftMintsFor(scan: WalletScan): Set<string> {
   for (const n of scan.nfts) {
     if (n.standard === 'nft' || n.standard === 'pnft' || n.standard === 'edition') mints.add(n.id)
   }
-  // Without DAS data, any 0-decimal single-unit account might be an NFT: keep it out of the dust-burn path.
-  if (!scan.dasAvailable) {
-    for (const t of scan.tokens) if (t.decimals === 0 && t.rawAmount === 1n) mints.add(t.mint)
-  }
+  // DAS can be unavailable, lagging or incomplete: any 0-decimal single-unit account might be an NFT, so keep it out of the dust-burn path.
+  for (const t of scan.tokens) if (t.decimals === 0 && t.rawAmount === 1n) mints.add(t.mint)
   return mints
 }
 

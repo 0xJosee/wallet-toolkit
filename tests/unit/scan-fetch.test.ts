@@ -112,6 +112,17 @@ describe('enrichScans', () => {
     const s = scan('A', [row({ mint: 'MintN', state: 'frozen' }), row({ mint: 'Fung', decimals: 0, rawAmount: 1n, address: 'f' })], true, [nftRow])
     const out = await enrichScans([s], jup, 1)
     expect(out.get('A')![0].category).toBe('nft')
-    expect(out.get('A')![1].category).not.toBe('nft')
+    expect(out.get('A')![1].category).toBe('nft')
+  })
+
+  it('treats 0-decimal single-unit accounts as NFTs even when DAS answered without them', async () => {
+    const { jup, getPrices } = fakeJup()
+    const s = scan('A', [
+      row({ mint: 'Fresh', address: 'f1' }),
+      row({ mint: 'FreshFrozen', address: 'f2', state: 'frozen' }),
+    ], true, [])
+    const out = await enrichScans([s], jup, 1)
+    expect(out.get('A')!.map((t) => t.category)).toEqual(['nft', 'nft'])
+    expect(getPrices).not.toHaveBeenCalled()
   })
 })
