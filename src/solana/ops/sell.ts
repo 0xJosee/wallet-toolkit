@@ -1,11 +1,11 @@
 import {
-  type AddressLookupTableAccount,
+  AddressLookupTableAccount,
   ComputeBudgetProgram,
   PublicKey,
   VersionedTransaction,
   type Connection,
 } from '@solana/web3.js'
-import { ORDER_MAX_AGE_MS, SELL_CHUNK, STAKE_PROGRAM_ID } from '@/config/constants'
+import { ORDER_MAX_AGE_MS, SELL_CHUNK } from '@/config/constants'
 import type { JupiterClient, JupOrder } from '@/solana/jupiter'
 import { en } from '@/lib/i18n'
 import { simulateTxWithState } from '@/solana/tx/build'
@@ -34,7 +34,10 @@ const MAX_WRITABLE_ACCOUNTS = 64
 const ACCOUNTS_PER_CALL = 100
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
-const BPF_UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111'
+const SYSTEM_PROGRAM = '11111111111111111111111111111111'
+const ADDRESS_LOOKUP_TABLE_PROGRAM = 'AddressLookupTab1e1111111111111111111111111'
+const MAX_DEFAULT_CU = 1_400_000
+const DEFAULT_CU_PER_IX = 200_000
 
 const SELL_ERR = {
   invalid_request: en['sell.err.invalid_request'],
@@ -57,14 +60,20 @@ function estimateFee(tx: VersionedTransaction): bigint {
   const budgetProgram = ComputeBudgetProgram.programId.toBase58()
   let limit: bigint | undefined
   let price: bigint | undefined
+  let otherIxs = 0
   for (const ix of msg.compiledInstructions) {
-    if (keys[ix.programIdIndex]?.toBase58() !== budgetProgram) continue
+    if (keys[ix.programIdIndex]?.toBase58() !== budgetProgram) {
+      otherIxs++
+      continue
+    }
     const d = ix.data
     const view = new DataView(d.buffer, d.byteOffset, d.byteLength)
     if (d[0] === SET_COMPUTE_UNIT_LIMIT && d.length >= 5) limit = BigInt(view.getUint32(1, true))
     else if (d[0] === SET_COMPUTE_UNIT_PRICE && d.length >= 9) price = view.getBigUint64(1, true)
   }
-  const priority = limit !== undefined && price !== undefined ? (price * limit + 999_999n) / 1_000_000n : 0n
+  // Without SetComputeUnitLimit the runtime grants 200k CU per non-budget instruction, capped at 1.4M.
+  const effLimit = limit ?? BigInt(Math.min(MAX_DEFAULT_CU, DEFAULT_CU_PER_IX * otherIxs))
+  const priority = price !== undefined ? (price * effLimit + 999_999n) / 1_000_000n : 0n
   return LAMPORTS_PER_SIGNATURE * BigInt(msg.header.numRequiredSignatures) + priority
 }
 
@@ -105,28 +114,42 @@ const sameBytes = (a: Uint8Array, b: Uint8Array, from: number, to: number) => {
 }
 const TOKEN_LAYOUT_LEN = 165
 /** Mint, owner, delegate (COption) and close authority (COption) ranges of a token account. */
-const IDENTITY_RANGES = [
-  [0, 32],
-  [32, 64],
-  [72, 108],
-  [129, 165],
-] as const
 const tokenAmount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength).getBigUint64(64, true)
-const identityKept = (a: Uint8Array, b: Uint8Array) => IDENTITY_RANGES.every(([f, t]) => sameBytes(a, b, f, t))
+/** Everything in a token account except the amount (64..72): mint, owner, delegate, state, delegatedAmount, isNative, closeAuthority. */
+const tokenIdentityKept = (a: Uint8Array, b: Uint8Array) =>
+  sameBytes(a, b, 0, 64) && sameBytes(a, b, 72, TOKEN_LAYOUT_LEN)
+
+/** True when `needle` occurs anywhere in `haystack`. */
+function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
+  const last = haystack.length - needle.length
+  for (let i = 0; i <= last; i++) {
+    if (haystack[i] !== needle[0]) continue
+    let j = 1
+    while (j < needle.length && haystack[i + j] === needle[j]) j++
+    if (j === needle.length) return true
+  }
+  return false
+}
+
+const sameData = (a: Uint8Array, b: Uint8Array) => a.length === b.length && sameBytes(a, b, 0, a.length)
 
 /**
  * Compares simulated post-state with pre-state for the owner, the sold token account and every
  * writable account of the transaction (including ones reached through lookup tables).
  *
  * Verified:
- * - sold token account: still exists and is initialized, exactly rawAmount left it, mint / owner /
- *   delegate / close authority unchanged;
- * - owner SOL (missing account = 0): did not fall by more than estFee plus two token-account rents;
- * - every other writable SPL token account (Token or Token-2022, owned by the user) still exists,
- *   keeps mint / owner / delegate / close authority, and its amount did not decrease;
- * - no writable account is owned by the Stake or upgradeable-loader program.
- * Not verified: the sale proceeds (what the user receives), and writable accounts the user does
- * not own or that do not exist before the swap.
+ * - owner account: same program owner and data length (no assign/allocate), SOL (missing = 0) did
+ *   not fall by more than estFee plus two token-account rents; a missing owner stays missing or
+ *   becomes an empty System account;
+ * - sold token account: exists, same program owner, exactly rawAmount left it, and nothing but the
+ *   amount changed (mint, owner, delegate, delegatedAmount, state, isNative, close authority);
+ * - every other writable user-owned SPL token account (Token / Token-2022): exists, same program
+ *   owner, only the amount changed and it did not decrease;
+ * - every other pre-existing writable account whose data contains the user's pubkey (stake, nonce,
+ *   vote, mints, lookup tables, ...): same program owner, identical data, lamports not lower;
+ * - newly created user token accounts have no delegate and no close authority.
+ * Not verified: the sale proceeds (what the user receives), and writable accounts that neither
+ * hold the user's pubkey nor exist before the swap.
  * `addrs[0]` is the owner and `addrs[1]` the sold token account.
  */
 function stateSafe(
@@ -138,42 +161,71 @@ function stateSafe(
   owner: string,
 ): boolean {
   if (!post) return false
+  const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
+
+  const preOwner = pre[0]
+  const postOwner = post[0]
+  if (preOwner) {
+    if (!postOwner || postOwner.owner !== preOwner.owner || postOwner.data.length !== preOwner.data.length) return false
+  } else if (postOwner && (postOwner.owner !== SYSTEM_PROGRAM || postOwner.data.length !== 0)) {
+    return false
+  }
+  if (lamports(preOwner) - lamports(postOwner) > estFee + RENT_ALLOWANCE) return false
+
   const preTok = pre[1]
   const postTok = post[1]
   if (!preTok || !postTok) return false
   if (preTok.data.length < TOKEN_LAYOUT_LEN || postTok.data.length < TOKEN_LAYOUT_LEN) return false
+  if (postTok.owner !== preTok.owner) return false
   if (postTok.data[108] === 0) return false
   if (tokenAmount(preTok.data) - tokenAmount(postTok.data) !== rawAmount) return false
-  if (!identityKept(preTok.data, postTok.data)) return false
-  const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
-  if (lamports(pre[0]) - lamports(post[0]) > estFee + RENT_ALLOWANCE) return false
+  if (!tokenIdentityKept(preTok.data, postTok.data)) return false
 
   const ownerBytes = new PublicKey(owner).toBytes()
+  const isTokenProgram = (o?: string) => o === TOKEN_PROGRAM || o === TOKEN_2022_PROGRAM
+  const tokenOwnedByUser = (a: NonNullable<Acct>) =>
+    isTokenProgram(a.owner) && a.data.length >= TOKEN_LAYOUT_LEN && ownerBytes.every((b, j) => a.data[32 + j] === b)
   for (let i = 2; i < addrs.length; i++) {
     const p = pre[i]
-    if (!p) continue
-    if (p.owner === STAKE_PROGRAM_ID || p.owner === BPF_UPGRADEABLE_LOADER) return false
-    const isUserToken =
-      (p.owner === TOKEN_PROGRAM || p.owner === TOKEN_2022_PROGRAM) &&
-      p.data.length >= TOKEN_LAYOUT_LEN &&
-      ownerBytes.every((b, j) => p.data[32 + j] === b)
-    if (!isUserToken) continue
     const q = post[i]
-    if (!q || q.data.length < TOKEN_LAYOUT_LEN || q.data[108] === 0) return false
-    if (!identityKept(p.data, q.data)) return false
-    if (tokenAmount(q.data) < tokenAmount(p.data)) return false
+    if (!p) {
+      // Created by the swap: a user token account must come without delegate / close authority.
+      if (q && tokenOwnedByUser(q)) {
+        if (q.data.slice(72, 76).some((b) => b !== 0) || q.data.slice(129, 133).some((b) => b !== 0)) return false
+      }
+      continue
+    }
+    if (tokenOwnedByUser(p)) {
+      if (!q || q.owner !== p.owner || q.data.length < TOKEN_LAYOUT_LEN || q.data[108] === 0) return false
+      if (!tokenIdentityKept(p.data, q.data)) return false
+      if (tokenAmount(q.data) < tokenAmount(p.data)) return false
+    } else if (containsBytes(p.data, ownerBytes)) {
+      if (!q || q.owner !== p.owner || !sameData(p.data, q.data) || q.lamports < p.lamports) return false
+    }
   }
   return true
 }
 
-/** Addresses of all writable accounts, resolving lookup tables; null if the order cannot be fully resolved. */
+/**
+ * Addresses of all writable accounts, resolving lookup tables from their on-chain accounts.
+ * Returns null when the order cannot be resolved safely; throws only on RPC failure.
+ */
 async function writableAccounts(conn: Connection, tx: VersionedTransaction): Promise<string[] | null> {
   const msg = tx.message
   const tables: AddressLookupTableAccount[] = []
   for (const l of msg.addressTableLookups) {
-    const { value } = await conn.getAddressLookupTable(l.accountKey)
-    if (!value) return null
-    tables.push(value)
+    const info = await conn.getAccountInfo(l.accountKey, 'confirmed')
+    if (!info || info.owner.toBase58() !== ADDRESS_LOOKUP_TABLE_PROGRAM) return null
+    try {
+      tables.push(
+        new AddressLookupTableAccount({
+          key: l.accountKey,
+          state: AddressLookupTableAccount.deserialize(info.data),
+        }),
+      )
+    } catch {
+      return null
+    }
   }
   try {
     const keys = msg.getAccountKeys({ addressLookupTableAccounts: tables })
@@ -197,7 +249,7 @@ async function quoteOne(
   slippageBps: number | null,
   now: () => number,
 ): Promise<SellQuote> {
-  if (req.rawAmount <= 0n || req.mint === outputMint) return { req, error: 'invalid_request' }
+  if (req.rawAmount <= 0n || req.mint === outputMint || req.owner === req.tokenAccount) return { req, error: 'invalid_request' }
   try {
     new PublicKey(req.owner)
     new PublicKey(req.tokenAccount)

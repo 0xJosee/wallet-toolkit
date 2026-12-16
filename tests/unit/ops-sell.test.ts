@@ -122,6 +122,15 @@ const b64 = (d: Uint8Array) => Buffer.from(d).toString('base64')
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 const SYSTEM = '11111111111111111111111111111111'
 
+function encodeTable(t: AddressLookupTableAccount): Uint8Array {
+  const out = new Uint8Array(56 + 32 * t.state.addresses.length)
+  const v = new DataView(out.buffer)
+  v.setUint32(0, 1, true)
+  v.setBigUint64(4, t.state.deactivationSlot, true)
+  t.state.addresses.forEach((a, i) => out.set(a.toBytes(), 56 + 32 * i))
+  return out
+}
+
 function fakeConn(
   err: unknown = null,
   o: {
@@ -169,15 +178,17 @@ function fakeConn(
       return x ? { lamports: x.lamports, data: x.data, owner: new PublicKey(x.owner ?? SYSTEM) } : null
     }),
   )
-  const getAddressLookupTable = vi.fn(async (key: PublicKey) => ({
-    context: { slot: 1 },
-    value: o.tables?.find((t) => t.key.equals(key)) ?? null,
-  }))
+  const getAccountInfo = vi.fn(async (key: PublicKey, _c?: unknown) => {
+    const t = o.tables?.find((x) => x.key.equals(key))
+    if (t) return { lamports: 1, data: encodeTable(t), owner: new PublicKey('AddressLookupTab1e1111111111111111111111111') }
+    const x = o.extraPre?.[key.toBase58()]
+    return x ? { lamports: x.lamports, data: x.data, owner: new PublicKey(x.owner ?? SYSTEM) } : null
+  })
   return {
-    conn: { simulateTransaction, getMultipleAccountsInfo, getAddressLookupTable } as unknown as Connection,
+    conn: { simulateTransaction, getMultipleAccountsInfo, getAccountInfo } as unknown as Connection,
     simulateTransaction,
     getMultipleAccountsInfo,
-    getAddressLookupTable,
+    getAccountInfo,
   }
 }
 
@@ -320,7 +331,7 @@ describe('quoteSells', () => {
       expect(r).toEqual({ req: req(), error: 'order_unsafe' })
     }
     const ownerAcct = (lamports: number): Acct => ({ lamports, data: new Uint8Array(0) })
-    const tokAcct = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d })
+    const tokAcct = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d, owner: TOKEN_PROGRAM })
 
     it('rejects a SOL drain beyond fee plus rent allowance', async () => {
       await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000 - 5200 - 4_078_560 - 1), tokAcct(tokenData({ amount: 4_000_000n }))] }))
@@ -398,10 +409,118 @@ describe('quoteSells', () => {
       expect((await run(c, tx) as PlannedTx).via).toBe('jupiter')
       expect(c.getMultipleAccountsInfo.mock.calls[0][0]).toHaveLength(3)
     })
-    it('rejects a writable stake account', async () => {
-      const { c, tx } = lookupConn(other(base), { [OTHER_TOK.toBase58()]: { lamports: 1, data: new Uint8Array(200), owner: 'Stake11111111111111111111111111111111111111' } })
+    const STAKE = 'Stake11111111111111111111111111111111111111'
+    const withKey = (key: PublicKey, extra = 0) => {
+      const d = new Uint8Array(200 + extra)
+      d.set(key.toBytes(), 44)
+      return d
+    }
+    const referencing = (pre: Acct, post: Acct) => lookupConn(post, { [OTHER_TOK.toBase58()]: pre })
+
+    it('rejects a stake account the user controls when its authority changes', async () => {
+      const { c, tx } = referencing(
+        { lamports: 5, data: withKey(owner), owner: STAKE },
+        { lamports: 5, data: withKey(OTHER_KEY), owner: STAKE },
+      )
       expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
     })
+    it('rejects a nonce-like system account holding the user key when lamports drop', async () => {
+      const { c, tx } = referencing(
+        { lamports: 1000, data: withKey(owner), owner: SYSTEM },
+        { lamports: 10, data: withKey(owner), owner: SYSTEM },
+      )
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a mint whose authority is the user when it changes', async () => {
+      const { c, tx } = referencing(
+        { lamports: 5, data: withKey(owner), owner: TOKEN_PROGRAM },
+        { lamports: 5, data: withKey(OTHER_KEY), owner: TOKEN_PROGRAM },
+      )
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a reassigned program owner on a user-referencing account', async () => {
+      const { c, tx } = referencing(
+        { lamports: 5, data: withKey(owner), owner: STAKE },
+        { lamports: 5, data: withKey(owner), owner: SYSTEM },
+      )
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('allows changes to a stake-pool account that does not reference the user', async () => {
+      const { c, tx } = referencing(
+        { lamports: 5, data: new Uint8Array(200), owner: STAKE },
+        { lamports: 1, data: new Uint8Array(200).fill(9), owner: STAKE },
+      )
+      expect((await run(c, tx) as PlannedTx).via).toBe('jupiter')
+    })
+    it('rejects delegatedAmount being raised on a delegated user token account', async () => {
+      const del = tokenData({ amount: 7n, delegate: OTHER_KEY.toBytes() })
+      const raised = del.slice()
+      raised[121] = 5 // delegatedAmount at 121..129
+      const { c, tx } = referencing(other(del), other(raised))
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a user token account moved to another program owner', async () => {
+      const { c, tx } = referencing(other(base), { lamports: 2_039_280, data: base, owner: SYSTEM })
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('checks newly created user token accounts for delegate and close authority', async () => {
+      const mk = (d: Uint8Array) => {
+        const { tx, table } = makeLookupTx([OTHER_TOK])
+        return { tx, c: fakeConn(null, { tables: [table], extraPost: { [OTHER_TOK.toBase58()]: other(d) } }) }
+      }
+      const bad = mk(tokenData({ amount: 900n, delegate: OTHER_KEY.toBytes() }))
+      expect(await run(bad.c, bad.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      const bad2 = mk(tokenData({ amount: 900n, closeAuth: OTHER_KEY.toBytes() }))
+      expect(await run(bad2.c, bad2.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      const ok = mk(tokenData({ amount: 900n }))
+      expect((await run(ok.c, ok.tx) as PlannedTx).via).toBe('jupiter')
+    })
+    it('rejects reassigning or allocating the owner account', async () => {
+      const mkOwner = (post: Acct) =>
+        fakeConn(null, {
+          post: [post, sold()],
+        })
+      const assign = mkOwner({ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0), owner: TOKEN_PROGRAM })
+      expect(await run(assign, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      const alloc = mkOwner({ lamports: 1_000_000_000 - 5200, data: new Uint8Array(10), owner: SYSTEM })
+      expect(await run(alloc, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      const none = fakeConn(null, { pre: [null, other(tokenData({ amount: 5_000_000n }))], post: [{ lamports: 1, data: new Uint8Array(0), owner: TOKEN_PROGRAM }, sold()] })
+      const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, none.conn, [req()], WSOL_MINT, null)
+      expect(g).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a sold token account moved to another program owner or with delegatedAmount changed', async () => {
+      const moved = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) }, { lamports: 1, data: tokenData({ amount: 4_000_000n }), owner: SYSTEM }] })
+      expect(await run(moved, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      const d = tokenData({ amount: 4_000_000n })
+      d[121] = 1
+      const dm = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) }, other(d)] })
+      expect(await run(dm, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a lookup table address that is not a lookup table, and reports RPC errors as network', async () => {
+      const { tx } = makeLookupTx([OTHER_TOK])
+      const fake = fakeConn()
+      const tableKey = (VersionedTransaction.deserialize(Buffer.from(tx, 'base64')).message.addressTableLookups[0].accountKey)
+      fake.getAccountInfo.mockResolvedValueOnce({ lamports: 1, data: new Uint8Array(100), owner: new PublicKey(SYSTEM) })
+      expect(await run(fake, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(tableKey).toBeDefined()
+      const fake2 = fakeConn()
+      fake2.getAccountInfo.mockRejectedValueOnce(new Error('rpc'))
+      expect(await run(fake2, tx)).toEqual({ req: req(), error: 'network' })
+    })
+    it('rejects a request whose token account is the owner', async () => {
+      const c = fakeConn()
+      const { jup, getOrder } = fakeJup(async () => order())
+      const bad = req(MINT, { tokenAccount: owner.toBase58() })
+      expect((await quoteSells(jup, c.conn, [bad], WSOL_MINT, null))[0]).toEqual({ req: bad, error: 'invalid_request' })
+      expect(getOrder).not.toHaveBeenCalled()
+    })
+    it('uses the runtime default CU limit when only a price is set', async () => {
+      // one non-budget instruction -> 200_000 CU; 5_000_000 micro-lamports/CU -> 1_000_000 lamports
+      const tx = makeTx(owner, { price: 5_000_000 })
+      const [r] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, fakeConn().conn, [req()], WSOL_MINT, null)
+      expect((r as PlannedTx).estFeeLamports).toBe(1_005_000n)
+    })
+
     it('rejects a missing lookup table', async () => {
       const { tx } = makeLookupTx([OTHER_TOK])
       expect(await run(fakeConn(), tx)).toEqual({ req: req(), error: 'order_unsafe' })
