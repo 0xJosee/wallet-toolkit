@@ -9,6 +9,7 @@ import {
   VersionedTransaction,
   type Connection,
 } from '@solana/web3.js'
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { describe, expect, it, vi } from 'vitest'
 import { en } from '@/lib/i18n'
 import { ORDER_MAX_AGE_MS, USDC_MINT, WSOL_MINT } from '@/config/constants'
@@ -114,9 +115,16 @@ function fakeJup(impl: JupiterClient['getOrder']) {
 const MINT_KEY = Keypair.generate().publicKey
 const OTHER_KEY = Keypair.generate().publicKey
 
-function tokenData(o: { owner?: Uint8Array; amount: bigint; delegate?: Uint8Array; closeAuth?: Uint8Array; state?: number }) {
+function tokenData(o: {
+  mint?: Uint8Array
+  owner?: Uint8Array
+  amount: bigint
+  delegate?: Uint8Array
+  closeAuth?: Uint8Array
+  state?: number
+}) {
   const d = new Uint8Array(165)
-  d.set(MINT_KEY.toBytes(), 0)
+  d.set(o.mint ?? MINT_KEY.toBytes(), 0)
   d.set(o.owner ?? owner.toBytes(), 32)
   new DataView(d.buffer).setBigUint64(64, o.amount, true)
   if (o.delegate) {
@@ -480,6 +488,21 @@ describe('quoteSells', () => {
       const { c, tx } = referencing(other(base), { lamports: 2_039_280, data: base, owner: SYSTEM })
       expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
     })
+    it('rejects excess lamports withdrawn from another user token account or the sold one', async () => {
+      // e.g. Token-2022 WithdrawExcessLamports signed by the user; the owner's own SOL only pays the fee.
+      const { c, tx } = referencing(
+        { lamports: 2_039_280 + 1_000_000, data: base, owner: TOKEN_PROGRAM },
+        { lamports: 2_039_280, data: base, owner: TOKEN_PROGRAM },
+      )
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      const soldExcess = fakeConn(null, {
+        pre: [
+          { lamports: 1_000_000_000, data: new Uint8Array(0) },
+          { lamports: 2_039_280 + 1_000_000, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM },
+        ],
+      })
+      expect(await run(soldExcess, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
     it('checks newly created user token accounts for delegate and close authority', async () => {
       const mk = (d: Uint8Array) => {
         const { tx, table } = makeLookupTx([OTHER_TOK])
@@ -552,18 +575,38 @@ describe('quoteSells', () => {
       const START = 1_000_000_000
       const FEE = 5200
       const RENT = 2_039_280
+      const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+      const USDC = new PublicKey(USDC_MINT)
       const prefunded = (): Acct => ({ lamports: 1_000_000, data: new Uint8Array(0), owner: SYSTEM })
-      // OTHER_TOK behind a lookup table with the given pre/post state; owner ends with `ownerPost` lamports.
-      const withOwnerPost = (ownerPost: number, pre: Acct, post: Acct) => {
-        const { tx, table } = makeLookupTx([OTHER_TOK])
+      /** The owner's associated token address for `mint` under `program`. */
+      const ataOf = (program: string, mint = USDC) => getAssociatedTokenAddressSync(mint, owner, false, new PublicKey(program))
+      /** A user token account of the output mint (USDC), Initialized unless `state` says otherwise. */
+      const outTok = (o: { lamports?: number; state?: number; mint?: PublicKey } = {}): Acct => ({
+        lamports: o.lamports ?? RENT,
+        data: tokenData({ mint: (o.mint ?? USDC).toBytes(), amount: 900n, state: o.state }),
+        owner: TOKEN_PROGRAM,
+      })
+      // `addr` (default OTHER_TOK) behind a lookup table with the given pre/post state; the owner goes
+      // from `ownerPre` (default START) to `ownerPost` lamports.
+      const withOwnerPost = (ownerPost: number, pre: Acct, post: Acct, o: { addr?: PublicKey; ownerPre?: number } = {}) => {
+        const addr = o.addr ?? OTHER_TOK
+        const { tx, table } = makeLookupTx([addr])
         const c = fakeConn(null, {
           tables: [table],
-          extraPre: pre ? { [OTHER_TOK.toBase58()]: pre } : {},
-          extraPost: { [OTHER_TOK.toBase58()]: post },
+          pre: [
+            { lamports: o.ownerPre ?? START, data: new Uint8Array(0) },
+            { lamports: RENT, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM },
+          ],
+          extraPre: pre ? { [addr.toBase58()]: pre } : {},
+          extraPost: { [addr.toBase58()]: post },
           post: [{ lamports: ownerPost, data: new Uint8Array(0) }, sold()],
         })
         return { c, tx }
       }
+      /** Sells into USDC, so the output ATA is the owner's USDC associated token account. */
+      const sellToUsdc = async (c: ReturnType<typeof fakeConn>, tx: string) =>
+        (await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], USDC_MINT, null))[0]
+      const unsafeResult = { req: req(), error: 'order_unsafe' }
 
       it('rejects a delegate on a user token account created at a pre-funded address', async () => {
         const { c, tx } = referencing(prefunded(), other(tokenData({ amount: 900n, delegate: OTHER_KEY.toBytes() })))
@@ -575,32 +618,57 @@ describe('quoteSells', () => {
         const { c, tx } = referencing(pre, post)
         expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
       })
-      it('accepts a clean user token account created at a pre-funded address, owner paying the top-up', async () => {
-        const { c, tx } = withOwnerPost(START - FEE - (RENT - 1_000_000), prefunded(), other(tokenData({ amount: 900n })))
-        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      it('accepts a clean output ATA created at a pre-funded address, owner paying the top-up', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - (RENT - 1_000_000), prefunded(), outTok(), { addr: ataOf(TOKEN_PROGRAM) })
+        expect(((await sellToUsdc(c, tx)) as PlannedTx).via).toBe('jupiter')
       })
-      it('rejects an owner SOL drop of 1 lamport beyond the fee plus new-account rent', async () => {
-        const created = other(tokenData({ amount: 900n }))
-        const fresh = withOwnerPost(START - FEE - RENT - 1, null, created)
-        expect(await run(fresh.c, fresh.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      it('rejects an owner SOL drop of 1 lamport beyond the fee plus output-ATA rent', async () => {
+        const addr = ataOf(TOKEN_PROGRAM)
+        const fresh = withOwnerPost(START - FEE - RENT - 1, null, outTok(), { addr })
+        expect(await sellToUsdc(fresh.c, fresh.tx)).toEqual(unsafeResult)
         // At a pre-funded address only the top-up counts, not the full rent.
-        const topUp = withOwnerPost(START - FEE - RENT, prefunded(), created)
-        expect(await run(topUp.c, topUp.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+        const topUp = withOwnerPost(START - FEE - RENT, prefunded(), outTok(), { addr })
+        expect(await sellToUsdc(topUp.c, topUp.tx)).toEqual(unsafeResult)
       })
-      it('accepts a sale that creates the user output ATA from the owner SOL', async () => {
-        const { c, tx } = withOwnerPost(START - FEE - RENT, null, other(tokenData({ amount: 900n })))
-        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      it('accepts a clean output ATA funded at exactly its rent from the owner SOL', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - RENT, null, outTok(), { addr: ataOf(TOKEN_PROGRAM) })
+        expect(((await sellToUsdc(c, tx)) as PlannedTx).via).toBe('jupiter')
       })
-      it('accepts a Token-2022 output ATA with extensions created from the owner SOL', async () => {
+      it('accepts a Token-2022 output ATA with extensions at its own rent minimum', async () => {
         // 170 bytes: base, account type 2 (Account), ImmutableOwner (type 7, length 0); rent (128 + 170) * 6960.
         const d = new Uint8Array(170)
-        d.set(tokenData({ amount: 900n }), 0)
+        d.set(tokenData({ mint: USDC.toBytes(), amount: 900n }), 0)
         d[165] = 2
         d[166] = 7
         const t22Rent = 2_074_080
-        const ata: Acct = { lamports: t22Rent, data: d, owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb' }
-        const { c, tx } = withOwnerPost(START - FEE - t22Rent, null, ata)
-        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+        const ata: Acct = { lamports: t22Rent, data: d, owner: TOKEN_2022 }
+        const { c, tx } = withOwnerPost(START - FEE - t22Rent, null, ata, { addr: ataOf(TOKEN_2022) })
+        expect(((await sellToUsdc(c, tx)) as PlannedTx).via).toBe('jupiter')
+      })
+      it('rejects owner SOL moved into a frozen new output ATA', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - RENT, null, outTok({ state: 2 }), { addr: ataOf(TOKEN_PROGRAM) })
+        expect(await sellToUsdc(c, tx)).toEqual(unsafeResult)
+      })
+      it('rejects owner SOL moved into a new user token account of a different mint', async () => {
+        const otherMint = Keypair.generate().publicKey
+        // At that mint's own associated address...
+        const own = withOwnerPost(START - FEE - RENT, null, outTok({ mint: otherMint }), { addr: ataOf(TOKEN_PROGRAM, otherMint) })
+        expect(await sellToUsdc(own.c, own.tx)).toEqual(unsafeResult)
+        // ...and with a different mint at the output ATA address (mint check alone).
+        const atOut = withOwnerPost(START - FEE - RENT, null, outTok({ mint: otherMint }), { addr: ataOf(TOKEN_PROGRAM) })
+        expect(await sellToUsdc(atOut.c, atOut.tx)).toEqual(unsafeResult)
+      })
+      it('rejects owner SOL moved into a new output-mint token account at a non-ATA address', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - RENT, null, outTok(), { addr: OTHER_TOK })
+        expect(await sellToUsdc(c, tx)).toEqual(unsafeResult)
+      })
+      it('rejects an output ATA funded above its rent-exempt minimum from the owner SOL', async () => {
+        const extra = 1_000_000_000
+        const { c, tx } = withOwnerPost(10 * START - FEE - RENT - extra, null, outTok({ lamports: RENT + extra }), {
+          addr: ataOf(TOKEN_PROGRAM),
+          ownerPre: 10 * START,
+        })
+        expect(await sellToUsdc(c, tx)).toEqual(unsafeResult)
       })
       it('does not credit owner SOL moved into a multisig crafted to look like a user token account', async () => {
         // 355-byte Multisig: signers from byte 3 are attacker-chosen, so bytes 32..64 can equal the user's

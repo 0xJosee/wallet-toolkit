@@ -5,6 +5,7 @@ import {
   VersionedTransaction,
   type Connection,
 } from '@solana/web3.js'
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { ORDER_MAX_AGE_MS, SELL_CHUNK } from '@/config/constants'
 import type { JupiterClient, JupOrder } from '@/solana/jupiter'
 import { en } from '@/lib/i18n'
@@ -178,6 +179,31 @@ function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
 
 const sameData = (a: Uint8Array, b: Uint8Array) => a.length === b.length && sameBytes(a, b, 0, a.length)
 
+const STATE_INITIALIZED = 1
+/** Rent-exempt minimum for `len` bytes of data: (128-byte overhead + len) x 3480 lamports/byte-year x 2 years. */
+const rentExemptMinimum = (len: number) => 6960n * (128n + BigInt(len))
+
+/**
+ * Lamports the owner may have paid into a new user token account `q` at `addr`. Only the clean output
+ * ATA earns credit: mint == outputMint, `addr` is the owner's associated address for its token
+ * program, state Initialized (not frozen). The credit is what it gained, at most its rent-exempt
+ * minimum. Any other new user token account earns none, so owner SOL moved into it counts as a drain.
+ */
+function outputAtaCredit(addr: string, p: Acct, q: NonNullable<Acct>, owner: string, outputMint: string): bigint {
+  let mint: PublicKey
+  let ata: string
+  try {
+    mint = new PublicKey(outputMint)
+    ata = getAssociatedTokenAddressSync(mint, new PublicKey(owner), false, new PublicKey(q.owner ?? '')).toBase58()
+  } catch {
+    return 0n
+  }
+  if (addr !== ata || !sameBytes(q.data, mint.toBytes(), 0, 32) || q.data[108] !== STATE_INITIALIZED) return 0n
+  const gained = BigInt(q.lamports) - BigInt(p?.lamports ?? 0)
+  const cap = rentExemptMinimum(q.data.length)
+  return gained < cap ? gained : cap
+}
+
 /**
  * Compares simulated post-state with pre-state for the owner, the sold token account and every
  * writable account of the transaction (including ones reached through lookup tables).
@@ -185,12 +211,13 @@ const sameData = (a: Uint8Array, b: Uint8Array) => a.length === b.length && same
  * Verified:
  * - owner account: same program owner and data length (no assign/allocate); a missing owner stays
  *   missing or becomes an empty System account; SOL (missing = 0) did not fall by more than estFee
- *   plus the lamports the accounts that became user token accounts gained (their rent);
- * - sold token account: exists, same program owner, exactly rawAmount left it, and nothing but the
+ *   plus the rent paid into a new clean output ATA (see `outputAtaCredit`);
+ * - sold token account: exists, same program owner, exactly rawAmount left it, nothing but the
  *   amount changed (mint, owner, delegate, delegatedAmount, state, isNative, close authority, data
- *   length and Token-2022 extensions);
+ *   length and Token-2022 extensions), lamports not lower;
  * - every other writable user-owned SPL token account (Token / Token-2022): exists, same program
- *   owner, only the amount and TransferFeeAmount values changed, and the amount did not decrease;
+ *   owner, only the amount and TransferFeeAmount values changed, the amount and the lamports did not
+ *   decrease;
  * - every other pre-existing writable account whose data contains the user's pubkey (stake, nonce,
  *   vote, mints, lookup tables, ...): same program owner, identical data, lamports not lower;
  * - accounts that became user token accounts (created, or not a user token account before: e.g. a
@@ -207,6 +234,7 @@ function stateSafe(
   rawAmount: bigint,
   estFee: bigint,
   owner: string,
+  outputMint: string,
 ): boolean {
   if (!post) return false
   const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
@@ -223,7 +251,7 @@ function stateSafe(
   const postTok = post[1]
   if (!preTok || !postTok) return false
   if (preTok.data.length < TOKEN_LAYOUT_LEN || postTok.data.length < TOKEN_LAYOUT_LEN) return false
-  if (postTok.owner !== preTok.owner) return false
+  if (postTok.owner !== preTok.owner || postTok.lamports < preTok.lamports) return false
   if (postTok.data[108] === 0) return false
   if (tokenAmount(preTok.data) - tokenAmount(postTok.data) !== rawAmount) return false
   if (!tokenIdentityKept(preTok.data, postTok.data) || !extensionsKept(preTok.data, postTok.data)) return false
@@ -239,27 +267,27 @@ function stateSafe(
         a.data.length !== MULTISIG_LEN &&
         a.data[TOKEN_LAYOUT_LEN] === ACCOUNT_TYPE_ACCOUNT
   const tokenOwnedByUser = (a: NonNullable<Acct>) => isTokenAccount(a) && ownerBytes.every((b, j) => a.data[32 + j] === b)
-  // Lamports gained by accounts that became user token accounts: the rent the owner may fund.
-  let newAccountLamports = 0n
+  // Rent the owner may have paid into a new clean output ATA.
+  let rentCredit = 0n
   for (let i = 2; i < addrs.length; i++) {
     const p = pre[i]
     const q = post[i]
     if (q && tokenOwnedByUser(q) && !(p && tokenOwnedByUser(p))) {
       // Became a user token account in this transaction: no delegate / close authority may come with it.
       if (q.data.slice(72, 76).some((b) => b !== 0) || q.data.slice(129, 133).some((b) => b !== 0)) return false
-      newAccountLamports += BigInt(q.lamports) - lamports(p)
+      rentCredit += outputAtaCredit(addrs[i], p, q, owner, outputMint)
     }
     if (!p) continue
     if (tokenOwnedByUser(p)) {
       if (!q || q.owner !== p.owner || q.data.length < TOKEN_LAYOUT_LEN || q.data[108] === 0) return false
       if (!tokenIdentityKept(p.data, q.data) || !extensionsKept(p.data, q.data)) return false
-      if (tokenAmount(q.data) < tokenAmount(p.data)) return false
+      if (tokenAmount(q.data) < tokenAmount(p.data) || q.lamports < p.lamports) return false
     } else if (containsBytes(p.data, ownerBytes)) {
       if (!q || q.owner !== p.owner || !sameData(p.data, q.data) || q.lamports < p.lamports) return false
     }
   }
   // The simulated post-state already has the fee deducted, and estFee is the exact runtime fee.
-  return lamports(preOwner) - lamports(postOwner) <= estFee + newAccountLamports
+  return lamports(preOwner) - lamports(postOwner) <= estFee + rentCredit
 }
 
 /**
@@ -361,7 +389,7 @@ async function quoteOne(
     replaceRecentBlockhash: false,
     addresses: addrs,
   })
-  if (simulation.ok && !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner)) {
+  if (simulation.ok && !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner, outputMint)) {
     return { req, error: 'order_unsafe' }
   }
   const action: Action = {
