@@ -23,11 +23,15 @@ function errorText(err: unknown): string {
   }
 }
 
-async function simulate(conn: Connection, tx: VersionedTransaction): Promise<SimResult> {
+export async function simulateTx(
+  conn: Connection,
+  tx: VersionedTransaction,
+  opts: { replaceRecentBlockhash: boolean },
+): Promise<SimResult> {
   try {
     const { value } = await conn.simulateTransaction(tx, {
       sigVerify: false,
-      replaceRecentBlockhash: true,
+      replaceRecentBlockhash: opts.replaceRecentBlockhash,
       commitment: 'confirmed',
     })
     if (value.err) return { ok: false, error: errorText(value.err), logs: value.logs ?? [] }
@@ -95,7 +99,7 @@ export async function buildPlans(
       continue
     }
 
-    const sim1 = await simulate(conn, first)
+    const sim1 = await simulateTx(conn, first, { replaceRecentBlockhash: true })
     if (!sim1.ok) {
       plans.push(plan(first, sim1, estimateFee(first, FIRST_PASS_MICRO_LAMPORTS, MAX_CU)))
       continue
@@ -104,7 +108,7 @@ export async function buildPlans(
     const cuLimit = Math.min(MAX_CU, Math.ceil(sim1.unitsConsumed * 1.15) + 1000)
     const microLamports = await getPriorityMicroLamports(conn, first, p.settings)
     const tx = compileTx(payer, blockhash, instructions, cuLimit, microLamports)
-    const sim2 = await simulate(conn, tx)
+    const sim2 = await simulateTx(conn, tx, { replaceRecentBlockhash: true })
     plans.push(plan(tx, sim2, estimateFee(tx, microLamports, cuLimit)))
   }
   return plans

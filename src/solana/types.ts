@@ -39,6 +39,17 @@ export interface PlannedTx {
   orderFetchedAt?: number
   simulation: SimResult
   estFeeLamports: bigint
+  /** Original sell request and Jupiter's quote; set on `via: 'jupiter'` plans. */
+  sell?: {
+    mint: string
+    rawAmount: bigint
+    outputMint: string
+    slippageBps: number | null
+    inAmount: string
+    outAmount: string
+    priceImpactPct: number | null
+    gasless: boolean
+  }
 }
 
 export type TxStatus = 'pending' | 'signing' | 'sent' | 'confirmed' | 'failed'
