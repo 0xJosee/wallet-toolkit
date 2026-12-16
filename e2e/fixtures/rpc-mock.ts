@@ -129,7 +129,7 @@ function answer(call: RpcCall, opts: MockOptions): object {
       return ok({ absoluteSlot: 1000, blockHeight: 900, epoch: 600, slotIndex: 10, slotsInEpoch: 432000, transactionCount: 1 })
     case 'getAssetsByOwner':
       if (opts.dasDown) return fail(-32601, 'Method not found')
-      return ok({ total: owner === fixtureOwner ? 1 : 0, limit: 1000, page: 1, items: owner === fixtureOwner ? [NFT_ASSET] : [] })
+      return ok({ total: owner === fixtureOwner ? 1 : 0, limit: 500, page: 1, items: owner === fixtureOwner ? [NFT_ASSET] : [] })
     case 'getLatestBlockhash':
       return ok({ context: { slot: 1 }, value: { blockhash: addr(200), lastValidBlockHeight: 1_000 } })
     case 'simulateTransaction':

@@ -22,8 +22,6 @@ export const SOL_RPC_METHODS: ReadonlySet<string> = new Set([
   'getAssetBatch',
 ])
 
-const MAX_BATCH = 20
-
 type Validation = { ok: true } | { ok: false; reason: string }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -62,17 +60,27 @@ function validateCall(call: unknown): Validation {
   return { ok: true }
 }
 
+/** One JSON-RPC call. Batches are refused: the app never sends one. */
 export function validateRpcPayload(body: unknown): Validation {
-  if (Array.isArray(body)) {
-    if (body.length === 0) return { ok: false, reason: 'empty batch' }
-    if (body.length > MAX_BATCH) return { ok: false, reason: `batch larger than ${MAX_BATCH}` }
-    for (const call of body) {
-      const result = validateCall(call)
-      if (!result.ok) return result
-    }
-    return { ok: true }
-  }
+  if (Array.isArray(body)) return { ok: false, reason: 'batch requests are not supported' }
   return validateCall(body)
+}
+
+/**
+ * Refusals shared by both proxies, checked before anything else. Browsers send Sec-Fetch-Site on
+ * every request; any value but same-origin means another site made the visitor's browser send it
+ * (a no-cors POST, an <img> GET), which per-IP limits cannot stop. Without the header (curl,
+ * server-side tools) the request goes on, bounded by the firewall. A POST must declare a JSON body,
+ * which a no-cors request cannot do.
+ */
+export function refuseRequest(request: Request): { status: 403 | 415; error: string } | null {
+  const site = request.headers.get('sec-fetch-site')
+  if (site !== null && site !== 'same-origin') return { status: 403, error: 'cross_site' }
+  if (request.method === 'POST') {
+    const type = (request.headers.get('content-type') ?? '').trim().toLowerCase()
+    if (!type.startsWith('application/json')) return { status: 415, error: 'unsupported_media_type' }
+  }
+  return null
 }
 
 type JupRoute = { method: string; path: string; cacheSeconds: number }

@@ -5,7 +5,12 @@ import { CORE_RECLAIM_EST_LAMPORTS, NFT_RECLAIM_EST_LAMPORTS, STAKE_PROGRAM_ID }
 import { isNftBurnable, nftStandard, stakeStatus, type DasAssetLike, type ParsedStake } from './classify'
 import type { NftRow, StakeRow, TokenAccountRow, WalletScan } from './types'
 
-const DAS_PAGE = 1000
+/**
+ * DAS page size. One Helius asset is a few KB of JSON (content, metadata attributes, files,
+ * compression, royalty, creators...), so a 1000-asset page can pass 4 MB, near the serverless
+ * response limit the RPC proxy runs under. 500 keeps a page around 1-2.5 MB.
+ */
+const DAS_PAGE = 500
 
 interface ParsedTokenInfo {
   mint: string

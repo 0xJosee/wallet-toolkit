@@ -11,9 +11,9 @@ describe('validateRpcPayload', () => {
   it('rejects other methods', () => {
     expect(validateRpcPayload(rpc('requestAirdrop')).ok).toBe(false)
   })
-  it('rejects batches over 20 and accepts 20', () => {
-    expect(validateRpcPayload(Array(21).fill(rpc('getBalance'))).ok).toBe(false)
-    expect(validateRpcPayload(Array(20).fill(rpc('getBalance')))).toEqual({ ok: true })
+  it('rejects every batch: the app never sends one', () => {
+    expect(validateRpcPayload([rpc('getBalance')]).ok).toBe(false)
+    expect(validateRpcPayload(Array(20).fill(rpc('getBalance'))).ok).toBe(false)
   })
   it('rejects empty batches and non-objects', () => {
     expect(validateRpcPayload([]).ok).toBe(false)

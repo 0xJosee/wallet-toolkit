@@ -59,14 +59,15 @@ describe('scanWallet', () => {
     expect(s.tokens).toHaveLength(3)
   })
 
-  it('pages DAS until a short page', async () => {
+  it('pages DAS 500 assets at a time until a short page', async () => {
     const mk = (i: number) => ({ id: `n${i}`, interface: 'V1_NFT', content: { metadata: { name: 'x' } }, grouping: [], compression: { compressed: true } })
-    rpc.mockResolvedValueOnce({ items: Array.from({ length: 1000 }, (_, i) => mk(i)) })
-    rpc.mockResolvedValueOnce({ items: [mk(1000)] })
+    rpc.mockResolvedValueOnce({ items: Array.from({ length: 500 }, (_, i) => mk(i)) })
+    rpc.mockResolvedValueOnce({ items: [mk(500)] })
     const s = await scanWallet(fakeConn(), OWNER)
     expect(rpc).toHaveBeenCalledTimes(2)
-    expect(rpc.mock.calls[1][2]).toMatchObject({ page: 2, limit: 1000 })
-    expect(s.nfts).toHaveLength(1001)
+    expect(rpc.mock.calls[0][2]).toMatchObject({ page: 1, limit: 500 })
+    expect(rpc.mock.calls[1][2]).toMatchObject({ page: 2, limit: 500 })
+    expect(s.nfts).toHaveLength(501)
     expect(s.nfts[0]).toMatchObject({ standard: 'cnft', burnable: false, tokenAccount: null, reclaimEstLamports: 0n })
   })
 })
