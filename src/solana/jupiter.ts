@@ -7,6 +7,7 @@ export interface JupOrder {
   lastValidBlockHeight: number
   inAmount: string
   outAmount: string
+  /** Price impact in percent (e.g. -0.05 means -0.05 %); negative = worse for the taker. */
   priceImpactPct: number | null
   gasless: boolean
 }
@@ -80,8 +81,9 @@ export function createJupiterClient(
       if (r.errorCode || typeof tx !== 'string' || tx === '') {
         throw new Error(String(r.errorMessage ?? 'Jupiter returned no transaction'))
       }
-      const impact = r.priceImpactPct
-      const impactNum = impact === undefined || impact === null ? NaN : Number(impact)
+      const toNum = (v: unknown) => (v === undefined || v === null || v === '' ? NaN : Number(v))
+      const pct = toNum(r.priceImpact)
+      const impactNum = Number.isFinite(pct) ? pct : toNum(r.priceImpactPct) * 100
       const lvbh = Number(r.lastValidBlockHeight)
       return {
         transaction: tx,

@@ -81,8 +81,17 @@ describe('createJupiterClient', () => {
     expect(o.inAmount).toBe(orderFixture.inAmount)
     expect(o.outAmount).toBe(orderFixture.outAmount)
     expect(o.gasless).toBe(orderFixture.gasless)
-    expect(o.priceImpactPct).toBe(Number(orderFixture.priceImpactPct))
+    expect(o.priceImpactPct).toBe(orderFixture.priceImpact)
     expect(typeof o.lastValidBlockHeight).toBe('number')
+  })
+
+  it('getOrder falls back to priceImpactPct * 100 when priceImpact is absent', async () => {
+    const { priceImpact: _omit, ...rest } = orderFixture
+    void _omit
+    const fetchMock = vi.fn().mockResolvedValue(json(rest))
+    const c = createJupiterClient(settings(), ORIGIN, fetchMock)
+    const o = await c.getOrder({ inputMint: 'IN', outputMint: 'OUT', amount: 1n, taker: 'T', slippageBps: null })
+    expect(o.priceImpactPct).toBe(Number(orderFixture.priceImpactPct) * 100)
   })
 
   it('getOrder sends slippageBps when set', async () => {
