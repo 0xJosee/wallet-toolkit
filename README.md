@@ -1,36 +1,79 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Wallet Toolkit
 
-## Getting Started
+Clean-up tools for crypto wallets. Phase 1 is Solana. EVM is planned.
 
-First, run the development server:
+## What it does
+
+- Close empty token accounts and reclaim the rent.
+- Burn and close dust and spam tokens.
+- Unwrap wSOL.
+- Revoke token delegations.
+- Burn spam NFTs (NFT, pNFT and Core assets).
+- Withdraw and deactivate stake accounts.
+- Sell dust in batches through Jupiter.
+
+It works with one connected wallet, or with many wallets at once. Wallets can be view-only addresses or imported private keys.
+
+## Security model
+
+This tool handles private keys. The claims below describe what the code in `src/` does.
+
+- **Keys stay in the browser.** Imported private keys live in memory only. Optionally, "Remember on this device" stores them in IndexedDB, encrypted with a password you choose (PBKDF2-SHA256, 600,000 iterations, 16-byte salt, then AES-GCM with a 256-bit key and a 12-byte IV). Signing happens in the browser.
+- **Mnemonic word lists are refused.** The import field only accepts private keys. Input that looks like a list of 12 or more words is rejected.
+- **The server runs two allowlisted proxies and nothing else.**
+  - `src/app/api/sol/rpc` accepts only these JSON-RPC methods: `getBalance`, `getAccountInfo`, `getMultipleAccounts`, `getTokenAccountsByOwner`, `getProgramAccounts`, `getLatestBlockhash`, `getBlockHeight`, `getEpochInfo`, `getSignatureStatuses`, `sendTransaction`, `simulateTransaction`, `getMinimumBalanceForRentExemption`, `getFeeForMessage`, `getRecentPrioritizationFees`, `getPriorityFeeEstimate`, `getAssetsByOwner`, `getAsset`, `getAssetBatch`. `getProgramAccounts` is allowed only for the stake program and only with a memcmp filter on a stake authority. Batches are limited to 20 calls and the body to 64 KiB (65,536 bytes). Only `jsonrpc`, `id`, `method` and `params` are forwarded, to the server-side `HELIUS_RPC_URL`.
+  - `src/app/api/jup/[...path]` accepts only `GET swap/v2/order`, `POST swap/v2/execute`, `GET price/v3` and `GET tokens/v2/search`, and forwards them to `https://api.jup.ag/` with the server-side `x-api-key`. POST bodies are limited to 16 KiB (16,384 bytes). Responses are cached for 30 s (`price/v3`) or 1 h (`tokens/v2/search`) on success, and not at all otherwise.
+- **Strict Content Security Policy** (`src/config/security-headers.ts`).
+  - `connect-src`: `'self'`, `https://api.jup.ag`, and the custom RPC hosts listed under Limits.
+  - `img-src`: `'self' data: blob: https:`.
+  - `script-src` is `'self' 'unsafe-inline'` in production (`'unsafe-eval'` is added in development only). Frames are denied, and `Referrer-Policy` is `no-referrer`.
+- **No analytics and no error tracking.** No such dependency or script is present.
+- **Every transaction is simulated before signing.** A transaction whose simulation fails is not sent. Before sending, each signature the app is responsible for is checked against the final signed message. If a wallet changed the message, the exact signed bytes are simulated again with signature verification, and the transaction is sent only if that passes.
+- **Jupiter orders are treated as untrusted.** The order transaction is decoded, the owner must be one of its signers, and the quoted input amount must equal the requested amount. The transaction is then simulated and its post-state is compared with the pre-state (`stateSafe` in `src/solana/ops/sell.ts`):
+  - owner account: same program owner and data length, and SOL did not fall by more than the fee plus the rent for a new output token account;
+  - sold token account: exactly the requested amount left it, and nothing else changed (mint, owner, delegate, state, close authority, extensions);
+  - every other writable token account of the user: amount and lamports did not decrease, identity fields unchanged;
+  - every other existing writable account that contains the user's public key (stake, nonce, vote, ...): same owner, identical data, lamports not lower;
+  - accounts that become user token accounts in the transaction have no delegate and no close authority.
+- **Known limitation.** The sale proceeds (what you receive) are not verified against the quote at signing time. The only guard is a re-quote: a Jupiter order older than 30 s is re-quoted right before signing, and the sale is dropped if the new output is more than 1 % below the previewed one. The extensions of newly created token accounts and writable accounts that neither hold your public key nor become your token accounts are also not checked.
+- **NFT images are off by default.** An image URL points at a server chosen by the NFT creator, so images load only after you switch them on, for that page visit only.
+- **Burn confirmation.** Burning a token priced at or above the dust threshold, or an NFT from a verified collection, requires typing `BURN`.
+
+Custom RPC URLs and a custom Jupiter API key set in Settings are stored in the browser's localStorage. With them, the browser calls those hosts directly instead of using the proxies.
+
+## Limits
+
+With the shared site keys, multi-wallet mode supports up to 20 wallets. Above that:
+
+- Scan and cleanup need your own RPC URL.
+- Selling needs your own Jupiter API key.
+
+Both are set in Settings. A custom RPC URL must be on one of these hosts (the CSP only allows them): `*.helius-rpc.com`, `*.quiknode.pro`, `*.rpcpool.com`, `api.mainnet-beta.solana.com`, `*.g.alchemy.com`, `rpc.ankr.com`.
+
+## Run locally
+
+Requires Node.js and pnpm 10 (`packageManager` is `pnpm@10.33.0`). The repository does not pin a Node version.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+pnpm install
+pnpm dev        # development server
+pnpm test       # unit tests (vitest)
+pnpm test:e2e   # end-to-end tests (Playwright)
+pnpm build      # production build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Environment variables
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Copy `.env.example` to `.env.local` and fill in your own values.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Variable | Scope | Purpose |
+| --- | --- | --- |
+| `HELIUS_RPC_URL` | server | Helius RPC URL (including its API key) used by `/api/sol/rpc`. |
+| `JUPITER_API_KEY` | server | Jupiter API key used by `/api/jup/*`. |
+| `NEXT_PUBLIC_REPO_URL` | public | Link to the source repository shown in the UI. |
 
-## Learn More
+If `HELIUS_RPC_URL` or `JUPITER_API_KEY` is missing or invalid, both proxies answer 503.
 
-To learn more about Next.js, take a look at the following resources:
+## License
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+License: TBD
