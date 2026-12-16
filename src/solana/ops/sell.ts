@@ -1,5 +1,11 @@
-import { ComputeBudgetProgram, PublicKey, VersionedTransaction, type Connection } from '@solana/web3.js'
-import { ORDER_MAX_AGE_MS, SELL_CHUNK } from '@/config/constants'
+import {
+  type AddressLookupTableAccount,
+  ComputeBudgetProgram,
+  PublicKey,
+  VersionedTransaction,
+  type Connection,
+} from '@solana/web3.js'
+import { ORDER_MAX_AGE_MS, SELL_CHUNK, STAKE_PROGRAM_ID } from '@/config/constants'
 import type { JupiterClient, JupOrder } from '@/solana/jupiter'
 import { en } from '@/lib/i18n'
 import { simulateTxWithState } from '@/solana/tx/build'
@@ -22,6 +28,13 @@ const SET_COMPUTE_UNIT_LIMIT = 2
 const SET_COMPUTE_UNIT_PRICE = 3
 /** Allowance for up to two token-account rents (2 x 2_039_280) the swap may legitimately fund. */
 const RENT_ALLOWANCE = 4_078_560n
+/** A sell whose estimated fee (signatures + priority) exceeds this is treated as hostile. */
+export const MAX_SELL_FEE_LAMPORTS = 10_000_000n
+const MAX_WRITABLE_ACCOUNTS = 64
+const ACCOUNTS_PER_CALL = 100
+const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+const BPF_UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111'
 
 const SELL_ERR = {
   invalid_request: en['sell.err.invalid_request'],
@@ -33,7 +46,8 @@ const SELL_ERR = {
 
 /** English text for a sell error code; unknown codes get the generic transaction error. */
 export function sellErrorText(code: string): string {
-  return (SELL_ERR as Record<string, string>)[code] ?? en['tx.err.generic']
+  if (code === 'network') return en['tx.err.network']
+  return Object.hasOwn(SELL_ERR, code) ? SELL_ERR[code as keyof typeof SELL_ERR] : en['tx.err.generic']
 }
 
 /** Base signature fees plus the priority fee from the message's ComputeBudget instructions. */
@@ -65,9 +79,12 @@ function fromBase64(b64: string): Uint8Array {
  * Jupiter's response is untrusted. This only guarantees that the transaction decodes, that the
  * owner is one of its required signers (and the fee payer unless the order is gasless), and that
  * the quoted inAmount equals the requested amount. It says nothing about what the transaction
- * does; that is checked against the simulated post-state (see `postStateSafe`).
+ * does; that is checked against the simulated post-state (see `stateSafe`).
  */
-function parseOrder(order: JupOrder, req: SellRequest): VersionedTransaction | null {
+function parseOrder(
+  order: JupOrder,
+  req: SellRequest,
+): { tx: VersionedTransaction; ownerIdx: number } | null {
   if (order.inAmount !== req.rawAmount.toString()) return null
   let tx: VersionedTransaction
   try {
@@ -75,43 +92,101 @@ function parseOrder(order: JupOrder, req: SellRequest): VersionedTransaction | n
   } catch {
     return null
   }
-  const idx = tx.message.staticAccountKeys.findIndex((k) => k.toBase58() === req.owner)
-  if (idx < 0 || idx >= tx.message.header.numRequiredSignatures) return null
-  if (!order.gasless && idx !== 0) return null
-  return tx
+  const ownerIdx = tx.message.staticAccountKeys.findIndex((k) => k.toBase58() === req.owner)
+  if (ownerIdx < 0 || ownerIdx >= tx.message.header.numRequiredSignatures) return null
+  if (!order.gasless && ownerIdx !== 0) return null
+  return { tx, ownerIdx }
 }
 
-type Acct = { lamports: number; data: Uint8Array } | null
+type Acct = { lamports: number; data: Uint8Array; owner?: string } | null
 const sameBytes = (a: Uint8Array, b: Uint8Array, from: number, to: number) => {
   for (let i = from; i < to; i++) if (a[i] !== b[i]) return false
   return true
 }
 const TOKEN_LAYOUT_LEN = 165
+/** Mint, owner, delegate (COption) and close authority (COption) ranges of a token account. */
+const IDENTITY_RANGES = [
+  [0, 32],
+  [32, 64],
+  [72, 108],
+  [129, 165],
+] as const
+const tokenAmount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength).getBigUint64(64, true)
+const identityKept = (a: Uint8Array, b: Uint8Array) => IDENTITY_RANGES.every(([f, t]) => sameBytes(a, b, f, t))
 
 /**
- * Compares the simulated post-state with the pre-state. Guarantees: the token account still
- * exists and is initialized; exactly rawAmount left it; its mint, owner, delegate and close
- * authority are unchanged; and the owner's SOL did not fall by more than the estimated fee plus
- * two token-account rents.
+ * Compares simulated post-state with pre-state for the owner, the sold token account and every
+ * writable account of the transaction (including ones reached through lookup tables).
+ *
+ * Verified:
+ * - sold token account: still exists and is initialized, exactly rawAmount left it, mint / owner /
+ *   delegate / close authority unchanged;
+ * - owner SOL (missing account = 0): did not fall by more than estFee plus two token-account rents;
+ * - every other writable SPL token account (Token or Token-2022, owned by the user) still exists,
+ *   keeps mint / owner / delegate / close authority, and its amount did not decrease;
+ * - no writable account is owned by the Stake or upgradeable-loader program.
+ * Not verified: the sale proceeds (what the user receives), and writable accounts the user does
+ * not own or that do not exist before the swap.
+ * `addrs[0]` is the owner and `addrs[1]` the sold token account.
  */
-function postStateSafe(
+function stateSafe(
+  addrs: string[],
   pre: Acct[],
   post: Acct[] | null,
   rawAmount: bigint,
   estFee: bigint,
+  owner: string,
 ): boolean {
-  const [preOwner, preTok] = pre
-  const postOwner = post?.[0]
-  const postTok = post?.[1]
-  if (!preOwner || !preTok || !postOwner || !postTok) return false
+  if (!post) return false
+  const preTok = pre[1]
+  const postTok = post[1]
+  if (!preTok || !postTok) return false
   if (preTok.data.length < TOKEN_LAYOUT_LEN || postTok.data.length < TOKEN_LAYOUT_LEN) return false
   if (postTok.data[108] === 0) return false
-  const amount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.byteLength).getBigUint64(64, true)
-  if (amount(preTok.data) - amount(postTok.data) !== rawAmount) return false
-  for (const [from, to] of [[0, 32], [32, 64], [72, 108], [129, 165]] as const) {
-    if (!sameBytes(preTok.data, postTok.data, from, to)) return false
+  if (tokenAmount(preTok.data) - tokenAmount(postTok.data) !== rawAmount) return false
+  if (!identityKept(preTok.data, postTok.data)) return false
+  const lamports = (a: Acct) => BigInt(a?.lamports ?? 0)
+  if (lamports(pre[0]) - lamports(post[0]) > estFee + RENT_ALLOWANCE) return false
+
+  const ownerBytes = new PublicKey(owner).toBytes()
+  for (let i = 2; i < addrs.length; i++) {
+    const p = pre[i]
+    if (!p) continue
+    if (p.owner === STAKE_PROGRAM_ID || p.owner === BPF_UPGRADEABLE_LOADER) return false
+    const isUserToken =
+      (p.owner === TOKEN_PROGRAM || p.owner === TOKEN_2022_PROGRAM) &&
+      p.data.length >= TOKEN_LAYOUT_LEN &&
+      ownerBytes.every((b, j) => p.data[32 + j] === b)
+    if (!isUserToken) continue
+    const q = post[i]
+    if (!q || q.data.length < TOKEN_LAYOUT_LEN || q.data[108] === 0) return false
+    if (!identityKept(p.data, q.data)) return false
+    if (tokenAmount(q.data) < tokenAmount(p.data)) return false
   }
-  return BigInt(preOwner.lamports) - BigInt(postOwner.lamports) <= estFee + RENT_ALLOWANCE
+  return true
+}
+
+/** Addresses of all writable accounts, resolving lookup tables; null if the order cannot be fully resolved. */
+async function writableAccounts(conn: Connection, tx: VersionedTransaction): Promise<string[] | null> {
+  const msg = tx.message
+  const tables: AddressLookupTableAccount[] = []
+  for (const l of msg.addressTableLookups) {
+    const { value } = await conn.getAddressLookupTable(l.accountKey)
+    if (!value) return null
+    tables.push(value)
+  }
+  try {
+    const keys = msg.getAccountKeys({ addressLookupTableAccounts: tables })
+    const out: string[] = []
+    for (let i = 0; i < keys.length; i++) {
+      if (!msg.isAccountWritable(i)) continue
+      const k = keys.get(i)
+      if (k) out.push(k.toBase58())
+    }
+    return out
+  } catch {
+    return null
+  }
 }
 
 async function quoteOne(
@@ -123,11 +198,9 @@ async function quoteOne(
   now: () => number,
 ): Promise<SellQuote> {
   if (req.rawAmount <= 0n || req.mint === outputMint) return { req, error: 'invalid_request' }
-  let ownerKey: PublicKey
-  let tokenKey: PublicKey
   try {
-    ownerKey = new PublicKey(req.owner)
-    tokenKey = new PublicKey(req.tokenAccount)
+    new PublicKey(req.owner)
+    new PublicKey(req.tokenAccount)
   } catch {
     return { req, error: 'invalid_request' }
   }
@@ -146,23 +219,39 @@ async function quoteOne(
   }
   const fetchedAt = now()
   if (!order.transaction) return { req, error: 'order_unavailable' }
-  const tx = parseOrder(order, req)
-  if (!tx) return { req, error: 'order_invalid' }
+  const parsed = parseOrder(order, req)
+  if (!parsed) return { req, error: 'order_invalid' }
+  const { tx, ownerIdx } = parsed
 
+  // `gasless` is the order's own claim: honour it only when the owner is not the fee payer.
+  const estFeeLamports = order.gasless && ownerIdx !== 0 ? 0n : estimateFee(tx)
+  if (estFeeLamports > MAX_SELL_FEE_LAMPORTS) return { req, error: 'order_unsafe' }
+
+  let addrs: string[]
   let pre: Acct[]
   try {
-    pre = await conn.getMultipleAccountsInfo([ownerKey, tokenKey], 'confirmed')
+    const writable = await writableAccounts(conn, tx)
+    if (!writable || writable.length > MAX_WRITABLE_ACCOUNTS) return { req, error: 'order_unsafe' }
+    addrs = [...new Set([req.owner, req.tokenAccount, ...writable])]
+    pre = []
+    for (let i = 0; i < addrs.length; i += ACCOUNTS_PER_CALL) {
+      const part = await conn.getMultipleAccountsInfo(
+        addrs.slice(i, i + ACCOUNTS_PER_CALL).map((a) => new PublicKey(a)),
+        'confirmed',
+      )
+      pre.push(...part.map((a) => (a ? { lamports: a.lamports, data: a.data, owner: a.owner.toBase58() } : null)))
+    }
   } catch {
-    return { req, error: 'order_failed' }
+    return { req, error: 'network' }
   }
-  if (!pre[0] || !pre[1]) return { req, error: 'order_unsafe' }
+  // A wallet with 0 SOL has no account (valid for gasless sales); a missing input token account is fatal.
+  if (!pre[1]) return { req, error: 'order_unsafe' }
 
-  const estFeeLamports = order.gasless ? 0n : estimateFee(tx)
   const { sim: simulation, accounts } = await simulateTxWithState(conn, tx, {
     replaceRecentBlockhash: false,
-    addresses: [req.owner, req.tokenAccount],
+    addresses: addrs,
   })
-  if (simulation.ok && !postStateSafe(pre, accounts, req.rawAmount, estFeeLamports)) {
+  if (simulation.ok && !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner)) {
     return { req, error: 'order_unsafe' }
   }
   const action: Action = {

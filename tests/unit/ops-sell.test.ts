@@ -1,7 +1,10 @@
 import {
+  AddressLookupTableAccount,
   ComputeBudgetProgram,
   Keypair,
+  PublicKey,
   SystemProgram,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
   type Connection,
@@ -10,7 +13,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { en } from '@/lib/i18n'
 import { ORDER_MAX_AGE_MS, USDC_MINT, WSOL_MINT } from '@/config/constants'
 import type { JupOrder, JupiterClient } from '@/solana/jupiter'
-import { chunkSells, quoteSells, refreshStale, sellErrorText, type SellRequest } from '@/solana/ops/sell'
+import { MAX_SELL_FEE_LAMPORTS, chunkSells, quoteSells, refreshStale, sellErrorText, type SellRequest } from '@/solana/ops/sell'
 import type { PlannedTx } from '@/solana/types'
 import orderFixture from '../fixtures/jup-order.json'
 import quoteOnlyFixture from '../fixtures/jup-order-quote-only.json'
@@ -30,6 +33,40 @@ function makeTx(signer: Keypair['publicKey'], opts: { price?: number; limit?: nu
   ]
   const msg = new TransactionMessage({ payerKey: signer, recentBlockhash: BLOCKHASH, instructions: ixs }).compileToV0Message()
   return Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
+}
+
+// Gasless: a third party pays; the owner signs but is not account 0.
+function makeGaslessTx(): string {
+  const payer = Keypair.generate().publicKey
+  const msg = new TransactionMessage({
+    payerKey: payer,
+    recentBlockhash: BLOCKHASH,
+    instructions: [SystemProgram.transfer({ fromPubkey: owner, toPubkey: payer, lamports: 1 })],
+  }).compileToV0Message()
+  return Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
+}
+
+// Owner is the payer; `hidden` is writable and only reachable through a lookup table.
+function makeLookupTx(hidden: PublicKey[]): { tx: string; table: AddressLookupTableAccount } {
+  const table = new AddressLookupTableAccount({
+    key: Keypair.generate().publicKey,
+    state: { deactivationSlot: 2n ** 64n - 1n, lastExtendedSlot: 0, lastExtendedSlotStartIndex: 0, addresses: hidden },
+  })
+  const msg = new TransactionMessage({
+    payerKey: owner,
+    recentBlockhash: BLOCKHASH,
+    instructions: [
+      new TransactionInstruction({
+        programId: Keypair.generate().publicKey,
+        keys: [
+          { pubkey: owner, isSigner: true, isWritable: true },
+          ...hidden.map((h) => ({ pubkey: h, isSigner: false, isWritable: true })),
+        ],
+        data: Buffer.alloc(1),
+      }),
+    ],
+  }).compileToV0Message([table])
+  return { tx: Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64'), table }
 }
 
 function order(over: Partial<JupOrder> = {}): JupOrder {
@@ -80,35 +117,68 @@ function tokenData(o: { owner?: Uint8Array; amount: bigint; delegate?: Uint8Arra
   return d
 }
 
-type Acct = { lamports: number; data: Uint8Array } | null
+type Acct = { lamports: number; data: Uint8Array; owner?: string } | null
 const b64 = (d: Uint8Array) => Buffer.from(d).toString('base64')
+const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
+const SYSTEM = '11111111111111111111111111111111'
 
 function fakeConn(
   err: unknown = null,
-  o: { pre?: Acct[]; post?: Acct[] | null } = {},
+  o: {
+    pre?: Acct[]
+    post?: Acct[] | null
+    extraPre?: Record<string, Acct>
+    extraPost?: Record<string, Acct>
+    tables?: AddressLookupTableAccount[]
+  } = {},
 ) {
   const pre = o.pre ?? [
     { lamports: 1_000_000_000, data: new Uint8Array(0) },
-    { lamports: 2_039_280, data: tokenData({ amount: 5_000_000n }) },
+    { lamports: 2_039_280, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM },
   ]
   const post =
     o.post === undefined
       ? [
           { lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) },
-          { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }) },
+          { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM },
         ]
       : o.post
-  const simulateTransaction = vi.fn(async (_tx: VersionedTransaction, _cfg?: unknown) => ({
+  const preMap: Record<string, Acct> = { [owner.toBase58()]: pre[0], [TOKEN_ACCOUNT]: pre[1], ...o.extraPre }
+  const postMap: Record<string, Acct> | null = post
+    ? { [owner.toBase58()]: post[0], [TOKEN_ACCOUNT]: post[1], ...o.extraPost }
+    : null
+  const simulateTransaction = vi.fn(
+    async (_tx: VersionedTransaction, cfg?: { accounts?: { addresses: string[] } }) => ({
+      context: { slot: 1 },
+      value: {
+        err,
+        logs: ['log'],
+        unitsConsumed: 5000,
+        accounts: postMap
+          ? (cfg?.accounts?.addresses ?? []).map((a) => {
+              const x = postMap[a]
+              return x ? { lamports: x.lamports, data: [b64(x.data), 'base64'], owner: x.owner ?? SYSTEM, executable: false } : null
+            })
+          : null,
+      },
+    }),
+  )
+  const getMultipleAccountsInfo = vi.fn(async (keys: Array<{ toBase58(): string }>, _c?: unknown) =>
+    keys.map((k) => {
+      const x = preMap[k.toBase58()]
+      return x ? { lamports: x.lamports, data: x.data, owner: new PublicKey(x.owner ?? SYSTEM) } : null
+    }),
+  )
+  const getAddressLookupTable = vi.fn(async (key: PublicKey) => ({
     context: { slot: 1 },
-    value: {
-      err,
-      logs: ['log'],
-      unitsConsumed: 5000,
-      accounts: post?.map((a) => (a ? { lamports: a.lamports, data: [b64(a.data), 'base64'], owner: '', executable: false } : null)) ?? null,
-    },
+    value: o.tables?.find((t) => t.key.equals(key)) ?? null,
   }))
-  const getMultipleAccountsInfo = vi.fn(async (_keys: unknown, _c?: unknown) => pre)
-  return { conn: { simulateTransaction, getMultipleAccountsInfo } as unknown as Connection, simulateTransaction, getMultipleAccountsInfo }
+  return {
+    conn: { simulateTransaction, getMultipleAccountsInfo, getAddressLookupTable } as unknown as Connection,
+    simulateTransaction,
+    getMultipleAccountsInfo,
+    getAddressLookupTable,
+  }
 }
 
 describe('quoteSells', () => {
@@ -127,8 +197,9 @@ describe('quoteSells', () => {
       sigVerify: false,
       replaceRecentBlockhash: false,
       commitment: 'confirmed',
-      accounts: { encoding: 'base64', addresses: [owner.toBase58(), TOKEN_ACCOUNT] },
+      accounts: { encoding: 'base64', addresses: expect.arrayContaining([owner.toBase58(), TOKEN_ACCOUNT]) },
     })
+    expect((simulateTransaction.mock.calls[0][1] as { accounts: { addresses: string[] } }).accounts.addresses.slice(0, 2)).toEqual([owner.toBase58(), TOKEN_ACCOUNT])
     expect(getMultipleAccountsInfo.mock.calls[0][1]).toBe('confirmed')
     const plan = p as PlannedTx
     expect(plan).toMatchObject({
@@ -168,7 +239,7 @@ describe('quoteSells', () => {
 
   it('charges no fee for gasless orders and nothing extra without compute budget', async () => {
     const { conn } = fakeConn()
-    const [g] = await quoteSells(fakeJup(async () => order({ gasless: true })).jup, conn, [req()], WSOL_MINT, null)
+    const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, conn, [req()], WSOL_MINT, null)
     expect((g as PlannedTx).estFeeLamports).toBe(0n)
     const plain = order({ transaction: makeTx(owner) })
     const [n] = await quoteSells(fakeJup(async () => plain).jup, conn, [req()], WSOL_MINT, null)
@@ -292,6 +363,78 @@ describe('quoteSells', () => {
     })
   })
 
+  describe('writable-account guards', () => {
+    const OTHER_TOK = Keypair.generate().publicKey
+    const sold = (): Acct => ({ lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM })
+    const other = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d, owner: TOKEN_PROGRAM })
+    const base = tokenData({ amount: 7n })
+    const run = async (c: ReturnType<typeof fakeConn>, tx: string) =>
+      (await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], WSOL_MINT, null))[0]
+
+    function lookupConn(post: Acct, extraPre: Record<string, Acct> = {}) {
+      const { tx, table } = makeLookupTx([OTHER_TOK])
+      const c = fakeConn(null, {
+        tables: [table],
+        extraPre: { [OTHER_TOK.toBase58()]: other(base), ...extraPre },
+        extraPost: { [OTHER_TOK.toBase58()]: post },
+      })
+      return { c, tx }
+    }
+
+    it('rejects a delegate set on another owner token account behind a lookup table', async () => {
+      const { c, tx } = lookupConn(other(tokenData({ amount: 7n, delegate: OTHER_KEY.toBytes() })))
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects draining another owner token account', async () => {
+      const { c, tx } = lookupConn(other(tokenData({ amount: 6n })))
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects closing another owner token account', async () => {
+      const { c, tx } = lookupConn(null)
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('accepts an increase on another owner token account (the output account)', async () => {
+      const { c, tx } = lookupConn(other(tokenData({ amount: 900n })))
+      expect((await run(c, tx) as PlannedTx).via).toBe('jupiter')
+      expect(c.getMultipleAccountsInfo.mock.calls[0][0]).toHaveLength(3)
+    })
+    it('rejects a writable stake account', async () => {
+      const { c, tx } = lookupConn(other(base), { [OTHER_TOK.toBase58()]: { lamports: 1, data: new Uint8Array(200), owner: 'Stake11111111111111111111111111111111111111' } })
+      expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects a missing lookup table', async () => {
+      const { tx } = makeLookupTx([OTHER_TOK])
+      expect(await run(fakeConn(), tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('rejects more than 64 writable accounts', async () => {
+      const { tx, table } = makeLookupTx(Array.from({ length: 65 }, () => Keypair.generate().publicKey))
+      expect(await run(fakeConn(null, { tables: [table] }), tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+    it('reports an RPC failure while reading pre-state as network', async () => {
+      const c = fakeConn()
+      c.getMultipleAccountsInfo.mockRejectedValueOnce(new Error('boom'))
+      expect(await run(c, makeTx(owner))).toEqual({ req: req(), error: 'network' })
+    })
+    it('plans a gasless sale for an owner with 0 SOL (no account)', async () => {
+      const c = fakeConn(null, {
+        pre: [null, { lamports: 2_039_280, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM }],
+        post: [null, sold()],
+      })
+      const r = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, c.conn, [req()], WSOL_MINT, null)
+      expect((r[0] as PlannedTx).estFeeLamports).toBe(0n)
+    })
+    it('ignores gasless when the owner is the fee payer, and caps the fee', async () => {
+      const c = fakeConn()
+      const [a] = await quoteSells(fakeJup(async () => order({ gasless: true })).jup, c.conn, [req()], WSOL_MINT, null)
+      expect((a as PlannedTx).estFeeLamports).toBe(5200n)
+      // 5000 base + 10_000_000_000 micro-lamports/CU * 1_400_000 CU / 1e6 = 14_000_000_000 lamports
+      const hostile = makeTx(owner, { price: 10_000_000_000, limit: 1_400_000 })
+      const [b] = await quoteSells(fakeJup(async () => order({ transaction: hostile })).jup, c.conn, [req()], WSOL_MINT, null)
+      expect(b).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(MAX_SELL_FEE_LAMPORTS).toBe(10_000_000n)
+    })
+  })
+
   it('keeps a plan with a failed simulation instead of converting it to an error', async () => {
     const { jup } = fakeJup(async () => order())
     const [r] = await quoteSells(jup, fakeConn({ InstructionError: [0, 'Custom'] }).conn, [req()], WSOL_MINT, null)
@@ -366,6 +509,8 @@ describe('sellErrorText', () => {
       expect(sellErrorText(c)).not.toBe(sellErrorText('nope'))
     }
     expect(sellErrorText('nope')).toBe(en['tx.err.generic'])
+    expect(sellErrorText('toString')).toBe(en['tx.err.generic'])
+    expect(sellErrorText('network')).toBe(en['tx.err.network'])
   })
 })
 

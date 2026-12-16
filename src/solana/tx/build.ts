@@ -23,7 +23,7 @@ function errorText(err: unknown): string {
   }
 }
 
-export type SimAccount = { lamports: number; data: Uint8Array } | null
+export type SimAccount = { lamports: number; data: Uint8Array; owner: string } | null
 
 /** Simulates and, when `addresses` is given, also returns the post-simulation state of those accounts. */
 export async function simulateTxWithState(
@@ -43,6 +43,7 @@ export async function simulateTxWithState(
         a
           ? {
               lamports: a.lamports,
+              owner: String(a.owner),
               data: Uint8Array.from(atob(Array.isArray(a.data) ? a.data[0] : String(a.data)), (c) => c.charCodeAt(0)),
             }
           : null,
