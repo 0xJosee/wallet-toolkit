@@ -6,8 +6,9 @@ import type { ConnectionConfig } from '@solana/web3.js'
 import type { Adapter } from '@solana/wallet-adapter-base'
 import { ConnectionProvider, WalletProvider } from '@solana/wallet-adapter-react'
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui'
-import '@solana/wallet-adapter-react-ui/styles.css'
 import { useSettings } from '@/state/settings'
+// Vendored copy without the remote font @import that the CSP blocks.
+import '@/styles/wallet-adapter.css'
 import { ThemeProvider } from './theme-provider'
 
 // Wallet Standard only: wallets announce themselves, nothing is bundled per wallet.

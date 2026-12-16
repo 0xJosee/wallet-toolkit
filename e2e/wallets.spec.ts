@@ -19,6 +19,17 @@ async function addAddresses(page: Page, text: string) {
   await page.getByRole('button', { name: 'Add addresses' }).click()
 }
 
+test('loading the page triggers no CSP violations', async ({ page }) => {
+  const violations: string[] = []
+  page.on('console', (m) => {
+    if (m.type() === 'error' && /Content Security Policy|Refused to/i.test(m.text())) violations.push(m.text())
+  })
+  await page.goto('/', { waitUntil: 'networkidle' })
+  await expect(page.getByRole('tab', { name: 'Connected wallet' })).toBeVisible()
+
+  expect(violations).toEqual([])
+})
+
 test('view-only address shows summary', async ({ page }) => {
   await mockApis(page)
   await openMany(page)
