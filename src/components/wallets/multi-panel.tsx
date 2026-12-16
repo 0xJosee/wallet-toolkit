@@ -24,7 +24,8 @@ const keyErrorText = (line: number, code: string) =>
 
 const labelClass = 'text-ink-muted block font-mono text-[12px]'
 
-type AddressResult = { secret: true } | { secret?: false; added: number; invalid: string[] }
+// Only counts are kept: unrecognized tokens may be fragments of a pasted key and are never rendered.
+type AddressResult = { secret: true } | { secret?: false; added: number; invalidCount: number }
 
 function AddressInput() {
   const addAddresses = useWallets((s) => s.addAddresses)
@@ -38,7 +39,7 @@ function AddressInput() {
     const r = addAddresses(el.value)
     // Clear in every case: if a key was pasted here, it must not stay on the page.
     el.value = ''
-    setResult(r.secretDetected ? { secret: true } : { added: r.added, invalid: r.invalid })
+    setResult(r.secretDetected ? { secret: true } : { added: r.added, invalidCount: r.invalid.length })
   }
 
   return (
@@ -55,8 +56,8 @@ function AddressInput() {
       ) : result ? (
         <div role="status" className="text-ink-muted text-sm">
           <p>{t('multi.addresses.added', { count: result.added })}</p>
-          {result.invalid.length > 0 ? (
-            <p className="text-brand">{t('multi.addresses.invalid', { list: result.invalid.join(', ') })}</p>
+          {result.invalidCount > 0 ? (
+            <p className="text-brand">{t('multi.addresses.invalid', { count: result.invalidCount })}</p>
           ) : null}
         </div>
       ) : null}
@@ -152,7 +153,15 @@ function KeyImport() {
 function scanStatus(e: WalletEntry, scans: Map<string, WalletScan>, errors: Map<string, string>) {
   if (e.chain === 'evm') return <span className="text-ink-faint">{t('wallets.evmSkipped')}</span>
   if (errors.has(e.address)) return <span className="text-brand">{t('wallets.scanFailed')}</span>
-  if (scans.has(e.address)) return <span>{t('wallets.scanned')}</span>
+  const scan = scans.get(e.address)
+  if (scan) {
+    return (
+      <span>
+        {t('wallets.scanned')}
+        {scan.dasAvailable ? null : <span className="text-brand"> · {t('wallets.nftsUnavailable')}</span>}
+      </span>
+    )
+  }
   return <span className="text-ink-faint">{t('wallets.notScanned')}</span>
 }
 

@@ -135,3 +135,29 @@ test('a price outage is reported instead of reading as nothing to clean', async 
   await expect(page.getByTestId('summary-dust')).toHaveText('—')
   await expect(page.getByTestId('summary-nfts')).toHaveText('1')
 })
+
+test('missing NFT data reads as unavailable, not as zero', async ({ page }) => {
+  await mockApis(page, { dasDown: true })
+  await openMany(page)
+  await addAddresses(page, OWNER)
+  await scanButton(page).click()
+
+  await expect(page.getByTestId('summary-reclaim')).toHaveText(/0\.00407856 SOL/)
+  await expect(page.getByTestId('summary-nfts')).toHaveText('—')
+  await expect(page.getByTestId('summary-nfts-hint')).toHaveText('NFT data unavailable from this RPC for 1 wallet(s)')
+  await expect(page.getByTestId(`wallet-${OWNER}`)).toContainText('NFTs unavailable')
+})
+
+test('unrecognized address entries are counted, never shown', async ({ page }) => {
+  // Shaped like a pasted JSON key after an address. The address parser never decodes it, so any 64 numbers do;
+  // three-digit values keep the word-boundary check below free of false matches.
+  const numbers = Array.from({ length: 64 }, (_, i) => 150 + i)
+  await openMany(page)
+  await addAddresses(page, `${OWNER}\n[${numbers.join(',')}]`)
+
+  const main = page.getByRole('main')
+  await expect(main).toContainText('Addresses added: 1')
+  await expect(main).toContainText('Entries not recognized: 64')
+  await expect(main).not.toContainText('[')
+  await expect(main).not.toContainText(new RegExp(`\\b(${numbers.join('|')})\\b`))
+})

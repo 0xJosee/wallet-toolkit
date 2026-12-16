@@ -65,6 +65,8 @@ export interface MockOptions {
   failOwners?: string[]
   /** Every Jupiter request answers 502. */
   jupiterDown?: boolean
+  /** The RPC has no DAS: getAssetsByOwner answers with a JSON-RPC error. */
+  dasDown?: boolean
 }
 
 type RpcCall = { jsonrpc: '2.0'; id: unknown; method: string; params?: unknown }
@@ -93,6 +95,7 @@ function answer(call: RpcCall, opts: MockOptions): object {
     case 'getEpochInfo':
       return ok({ absoluteSlot: 1000, blockHeight: 900, epoch: 600, slotIndex: 10, slotsInEpoch: 432000, transactionCount: 1 })
     case 'getAssetsByOwner':
+      if (opts.dasDown) return fail(-32601, 'Method not found')
       return ok({ total: owner === OWNER ? 1 : 0, limit: 1000, page: 1, items: owner === OWNER ? [NFT_ASSET] : [] })
     default:
       return fail(-32601, 'Method not found')

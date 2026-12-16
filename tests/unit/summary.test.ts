@@ -70,7 +70,7 @@ describe('computeSummary', () => {
   it('sums every wallet', () => {
     const a = [
       tok('A', 'empty', { rawAmount: 0n }),
-      tok('A', 'wsol', { isNative: true, rentLamports: RENT + 5_000_000n }),
+      tok('A', 'wsol', { isNative: true, rawAmount: 5_000_000n, rentLamports: RENT + 5_000_000n }),
       tok('A', 'dust', { usdPrice: 0.2, usdValue: 0.4, delegate: 'D1' }),
       tok('A', 'valuable', { usdPrice: 5, usdValue: 5 }),
       tok('A', 'unpriced'),
@@ -102,13 +102,14 @@ describe('computeSummary', () => {
     ])
 
     expect(computeSummary(classified, scans, DEFAULT_SETTINGS)).toEqual({
-      // Rent of empty and wSOL accounts only (R1): A empty + A wSOL + B empty.
-      reclaimableLamports: RENT + (RENT + 5_000_000n) + RENT,
+      // Rent of empty and wSOL accounts only (R1), never the wrapped balance: A empty + A wSOL + B empty.
+      reclaimableLamports: RENT * 3n,
       dustUsd: expect.closeTo(0.65, 10),
       dustCount: 2,
       burnableNfts: 2,
       delegations: 3,
       withdrawableStakeLamports: 2_000_000_500n,
+      walletsWithoutNftData: 0,
     })
   })
 
@@ -120,7 +121,24 @@ describe('computeSummary', () => {
       burnableNfts: 0,
       delegations: 0,
       withdrawableStakeLamports: 0n,
+      walletsWithoutNftData: 0,
     })
+  })
+
+  it('counts only the rent of a wSOL account, not the SOL wrapped in it', () => {
+    const wrapped = 50_000_000_000n
+    const tokens = [tok('A', 'wsol', { isNative: true, decimals: 9, rawAmount: wrapped, rentLamports: RENT + wrapped })]
+    const r = computeSummary(new Map([['A', tokens]]), new Map([['A', scan('A', { tokens })]]), DEFAULT_SETTINGS)
+    expect(r.reclaimableLamports).toBe(RENT)
+  })
+
+  it('counts wallets whose NFT data is unavailable', () => {
+    const scans = new Map([
+      ['A', scan('A', { dasAvailable: false })],
+      ['B', scan('B', { nfts: [nft({})] })],
+      ['C', scan('C', { dasAvailable: false })],
+    ])
+    expect(computeSummary(new Map(), scans, DEFAULT_SETTINGS)).toMatchObject({ walletsWithoutNftData: 2, burnableNfts: 1 })
   })
 
   it('counts NFTs, delegations and stake even when prices failed to load', () => {

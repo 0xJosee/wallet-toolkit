@@ -41,7 +41,10 @@ function Workspace() {
       <ModeSwitch mode={mode} onModeChange={setMode} />
 
       {mode === 'connected' ? (
-        <ConnectedPanel scanError={connected ? errors.get(connected) : undefined} />
+        <ConnectedPanel
+          scanError={connected ? errors.get(connected) : undefined}
+          nftsUnavailable={connected ? scans.get(connected)?.dasAvailable === false : false}
+        />
       ) : (
         <MultiPanel scans={scans} errors={errors} />
       )}

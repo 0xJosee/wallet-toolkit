@@ -14,6 +14,8 @@ export interface SummaryTotals {
   burnableNfts: number
   delegations: number
   withdrawableStakeLamports: bigint
+  /** Scanned wallets whose RPC returned no NFT data (no DAS), so `burnableNfts` is incomplete. */
+  walletsWithoutNftData: number
 }
 
 /**
@@ -36,11 +38,16 @@ export function computeSummary(
     burnableNfts: 0,
     delegations: 0,
     withdrawableStakeLamports: 0n,
+    walletsWithoutNftData: 0,
   }
   for (const tokens of classified.values()) {
     for (const tok of tokens) {
       // Rent only from accounts that can be closed as they are: empty ones and wrapped SOL.
-      if (tok.category === 'empty' || tok.category === 'wsol') totals.reclaimableLamports += tok.rentLamports
+      if (tok.category === 'empty') totals.reclaimableLamports += tok.rentLamports
+      // A wSOL account's lamports include the wrapped balance, which is the user's SOL and not rent.
+      if (tok.category === 'wsol' && tok.rentLamports > tok.rawAmount) {
+        totals.reclaimableLamports += tok.rentLamports - tok.rawAmount
+      }
       if (isDust(tok, settings.dustUsd)) {
         totals.dustUsd += tok.usdValue!
         totals.dustCount++
@@ -49,6 +56,7 @@ export function computeSummary(
   }
   // These need no prices, so they come from the raw scans and survive a price outage.
   for (const scan of scans.values()) {
+    if (!scan.dasAvailable) totals.walletsWithoutNftData++
     totals.burnableNfts += scan.nfts.filter(isNftCandidate).length
     totals.delegations += scan.tokens.filter((tok) => tok.delegate !== null).length
     for (const s of scan.stakes) if (s.canWithdraw) totals.withdrawableStakeLamports += s.lamports
@@ -63,7 +71,9 @@ function Card({ id, label, value, hint }: { id: string; label: string; value: st
       <div data-testid={id} className="mt-2 font-serif text-2xl font-medium tracking-tight">
         {value}
       </div>
-      <div className="text-ink-muted mt-1 text-sm">{hint}</div>
+      <div data-testid={`${id}-hint`} className="text-ink-muted mt-1 text-sm">
+        {hint}
+      </div>
     </div>
   )
 }
@@ -88,6 +98,8 @@ export function Summary({
   const na = t('summary.unavailable')
   const sol = (l: bigint) => `${lamportsToSol(l)} SOL`
   const counted = scans.size > 0
+  // Missing NFT data must not read as "no spam NFTs".
+  const nftsKnown = counted && totals.walletsWithoutNftData === 0
 
   return (
     <section aria-labelledby="summary-title" className="space-y-4">
@@ -120,8 +132,12 @@ export function Summary({
         <Card
           id="summary-nfts"
           label={t('summary.nfts')}
-          value={counted ? String(totals.burnableNfts) : na}
-          hint={t('summary.nftsHint')}
+          value={nftsKnown ? String(totals.burnableNfts) : na}
+          hint={
+            totals.walletsWithoutNftData > 0
+              ? t('summary.nftsUnavailable', { count: totals.walletsWithoutNftData })
+              : t('summary.nftsHint')
+          }
         />
         <Card
           id="summary-delegations"
