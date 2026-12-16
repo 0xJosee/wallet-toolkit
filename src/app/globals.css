@@ -1,0 +1,71 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  /* Editorial palette */
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+  --color-rule: var(--rule);
+  --color-brand: var(--brand);
+  --color-brand-soft: var(--brand-soft);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --font-serif: var(--font-newsreader);
+  --font-mono: var(--font-plex-mono);
+}
+
+/* Light: warm paper (default) */
+:root {
+  --radius: 0.625rem;
+
+  --paper: #faf8f4;
+  --ink: #1f1c17;
+  --ink-muted: #8b8578;
+  --ink-faint: #b4aea1;
+  --rule: #e8e3d8;
+  --brand: #be5b37;
+  --brand-soft: rgb(190 91 55 / 0.09);
+}
+
+/* Dark: warm near-black */
+.dark {
+  --paper: #181511;
+  --ink: #eae6dd;
+  --ink-muted: #8b8578;
+  --ink-faint: #5e594f;
+  --rule: #2b2820;
+  --brand: #d8794f;
+  --brand-soft: rgb(216 121 79 / 0.12);
+}
+
+@layer base {
+  * {
+    border-color: var(--rule);
+  }
+  body {
+    overflow-x: hidden;
+  }
+  ::selection {
+    background: var(--brand-soft);
+  }
+  .site a {
+    color: var(--ink);
+    text-decoration: underline;
+    text-decoration-color: var(--ink-faint);
+    text-underline-offset: 3px;
+    transition:
+      color 0.2s ease,
+      text-decoration-color 0.2s ease;
+  }
+  .site a:hover {
+    color: var(--brand);
+    text-decoration-color: var(--brand);
+  }
+}
