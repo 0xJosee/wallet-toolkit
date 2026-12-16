@@ -769,12 +769,17 @@ describe('executePlans — time bounds', () => {
 })
 
 describe('executePlans — shared status polling', () => {
-  /** A real timer per tick: every plan in flight registers (microtasks only) before it fires. */
-  const timedTicks = () => {
+  /**
+   * A tick fires once `ready()` holds (every plan has been sent or handed to Jupiter: signing is
+   * CPU-bound, so under load a fixed timer can fire before the last plan joins), then after one
+   * more real timer, by which time every waiter has registered (microtasks only).
+   */
+  const gatedTicks = (ready: () => boolean = () => true) => {
     const counter = { ticks: 0 }
-    const sleep = () => {
+    const sleep = async () => {
       counter.ticks++
-      return new Promise<void>((r) => setTimeout(r, 20))
+      while (!ready()) await new Promise((r) => setTimeout(r, 2))
+      await new Promise((r) => setTimeout(r, 20))
     }
     return { counter, sleep }
   }
@@ -783,8 +788,8 @@ describe('executePlans — shared status polling', () => {
   it('asks for every in-flight signature in one getSignatureStatuses call per tick, not one per plan', async () => {
     const owners = Array.from({ length: BATCH_CONCURRENCY }, () => Keypair.generate())
     const plans = owners.flatMap((owner) => [makePlan({ owner }), makePlan({ owner })])
-    const { conn, getSignatureStatuses, getBlockHeight } = fakeConn({ status: (_s, n) => (n < 2 ? null : confirmed()) })
-    const { counter, sleep } = timedTicks()
+    const { conn, getSignatureStatuses, getBlockHeight, sendRawTransaction } = fakeConn({ status: (_s, n) => (n < 2 ? null : confirmed()) })
+    const { counter, sleep } = gatedTicks(() => sendRawTransaction.mock.calls.length >= plans.length)
     const res = await executePlans(conn, plans, signersOf(owners), noJup(), () => {}, { pollMs: 2_000, sleep })
     expect(res.map((r) => r.status)).toEqual(plans.map(() => 'confirmed'))
     // 3 ticks (unknown, unknown, confirmed) for 8 plans: 3 calls of 8 signatures, not 24 calls.
@@ -803,8 +808,8 @@ describe('executePlans — shared status polling', () => {
     const jup = fakeJup(async () => {
       throw new Error('fetch failed')
     })
-    const { conn, getSignatureStatuses } = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
-    const { sleep } = timedTicks()
+    const { conn, getSignatureStatuses, sendRawTransaction } = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
+    const { sleep } = gatedTicks(() => sendRawTransaction.mock.calls.length >= 1 && jup.execute.mock.calls.length >= 1)
     const res = await executePlans(conn, [rpcPlan, jupPlan], signersOf([a, b]), jup, () => {}, {
       pollMs: 2_000,
       sleep,
@@ -817,7 +822,7 @@ describe('executePlans — shared status polling', () => {
 
   it('splits more than 256 waiting signatures into calls of at most 256 within one tick', async () => {
     const { conn, getSignatureStatuses, getBlockHeight } = fakeConn({ status: () => confirmed() })
-    const { counter, sleep } = timedTicks()
+    const { counter, sleep } = gatedTicks()
     const poller = createStatusPoller(conn, { pollMs: 2_000, sleep, rpcTimeoutMs: 1_000 })
     const sigs = Array.from({ length: 300 }, (_, k) => `sig-${k}`)
     const out = await Promise.all(sigs.map((sig) => poller.next(sig, true)))
