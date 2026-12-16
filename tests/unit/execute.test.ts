@@ -13,7 +13,7 @@ import { BATCH_CONCURRENCY } from '@/config/constants'
 import { en } from '@/lib/i18n'
 import type { JupiterClient } from '@/solana/jupiter'
 import { keypairSigner, walletSigner, type SolSigner } from '@/solana/signer'
-import { executePlans, selectRetryActions } from '@/solana/tx/execute'
+import { createStatusPoller, executePlans, selectRetryActions } from '@/solana/tx/execute'
 import type { Action, PlannedTx, SimResult, TxResult } from '@/solana/types'
 
 const PLAN_BLOCKHASH = Keypair.generate().publicKey.toBase58()
@@ -765,6 +765,75 @@ describe('executePlans — time bounds', () => {
       rpcTimeoutMs: 20,
     })
     expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'network' })
+  })
+})
+
+describe('executePlans — shared status polling', () => {
+  /** A real timer per tick: every plan in flight registers (microtasks only) before it fires. */
+  const timedTicks = () => {
+    const counter = { ticks: 0 }
+    const sleep = () => {
+      counter.ticks++
+      return new Promise<void>((r) => setTimeout(r, 20))
+    }
+    return { counter, sleep }
+  }
+  const signersOf = (kps: Keypair[]) => new Map<string, SolSigner>(kps.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)]))
+
+  it('asks for every in-flight signature in one getSignatureStatuses call per tick, not one per plan', async () => {
+    const owners = Array.from({ length: BATCH_CONCURRENCY }, () => Keypair.generate())
+    const plans = owners.flatMap((owner) => [makePlan({ owner }), makePlan({ owner })])
+    const { conn, getSignatureStatuses, getBlockHeight } = fakeConn({ status: (_s, n) => (n < 2 ? null : confirmed()) })
+    const { counter, sleep } = timedTicks()
+    const res = await executePlans(conn, plans, signersOf(owners), noJup(), () => {}, { pollMs: 2_000, sleep })
+    expect(res.map((r) => r.status)).toEqual(plans.map(() => 'confirmed'))
+    // 3 ticks (unknown, unknown, confirmed) for 8 plans: 3 calls of 8 signatures, not 24 calls.
+    expect(counter.ticks).toBe(3)
+    expect(getSignatureStatuses).toHaveBeenCalledTimes(3)
+    for (const [sigs] of getSignatureStatuses.mock.calls) expect(new Set(sigs).size).toBe(plans.length)
+    // The block height is read once per tick while something is still unsettled: 2, not 16.
+    expect(getBlockHeight).toHaveBeenCalledTimes(2)
+  })
+
+  it('polls Jupiter transactions of uncertain outcome in the same tick as rpc ones', async () => {
+    const a = Keypair.generate()
+    const b = Keypair.generate()
+    const rpcPlan = makePlan({ owner: a })
+    const jupPlan = makePlan({ owner: b, via: 'jupiter' })
+    const jup = fakeJup(async () => {
+      throw new Error('fetch failed')
+    })
+    const { conn, getSignatureStatuses } = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
+    const { sleep } = timedTicks()
+    const res = await executePlans(conn, [rpcPlan, jupPlan], signersOf([a, b]), jup, () => {}, {
+      pollMs: 2_000,
+      sleep,
+      jupiterUnknownWindowMs: 30_000,
+    })
+    expect(res.map((r) => r.status)).toEqual(['confirmed', 'confirmed'])
+    expect(getSignatureStatuses).toHaveBeenCalledTimes(2)
+    for (const [sigs] of getSignatureStatuses.mock.calls) expect(sigs).toHaveLength(2)
+  })
+
+  it('splits more than 256 waiting signatures into calls of at most 256 within one tick', async () => {
+    const { conn, getSignatureStatuses, getBlockHeight } = fakeConn({ status: () => confirmed() })
+    const { counter, sleep } = timedTicks()
+    const poller = createStatusPoller(conn, { pollMs: 2_000, sleep, rpcTimeoutMs: 1_000 })
+    const sigs = Array.from({ length: 300 }, (_, k) => `sig-${k}`)
+    const out = await Promise.all(sigs.map((sig) => poller.next(sig, true)))
+    expect(out.every((t) => t.status?.confirmationStatus === 'confirmed')).toBe(true)
+    expect(counter.ticks).toBe(1)
+    expect(getSignatureStatuses.mock.calls.map(([batch]) => batch.length)).toEqual([256, 44])
+    // Everything settled, so no block height was needed.
+    expect(getBlockHeight).not.toHaveBeenCalled()
+  })
+
+  it('reads a failed or hung status call as unknown for that tick only', async () => {
+    const { conn, getSignatureStatuses } = fakeConn({ status: () => confirmed() })
+    getSignatureStatuses.mockImplementationOnce(() => never())
+    const poller = createStatusPoller(conn, { pollMs: 0, sleep: async () => {}, rpcTimeoutMs: 20 })
+    expect((await poller.next('s', false)).status).toBeNull()
+    expect((await poller.next('s', false)).status?.confirmationStatus).toBe('confirmed')
   })
 })
 

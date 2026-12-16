@@ -15,7 +15,7 @@ import type { Action, PlannedTx, TxResult, TxStatus } from '@/solana/types'
 import { TX_ERROR, humanizeSimError } from './errors'
 
 export interface ExecuteOptions {
-  /** Interval between rebroadcasts / status polls. Default 2000. */
+  /** Interval between poll ticks (status polls and rebroadcasts), shared by every plan. Default 2000. */
   pollMs?: number
   sleep?: (ms: number) => Promise<void>
   /** How long to look for a Jupiter tx on chain after an ambiguous execute error. Default 30 000. */
@@ -30,12 +30,14 @@ export interface ExecuteOptions {
 
 /** Hard stop for the RPC confirmation loop (~5 min at 2 s) if the node never gives an answer. */
 const MAX_RPC_POLLS = 150
+/** Most signatures getSignatureStatuses accepts in one call. */
+const MAX_STATUSES_PER_CALL = 256
 
 interface Ctx {
   conn: Connection
   jup: JupiterClient
   pollMs: number
-  sleep: (ms: number) => Promise<void>
+  poller: StatusPoller
   unknownWindowMs: number
   executeTimeoutMs: number
   rpcTimeoutMs: number
@@ -156,26 +158,90 @@ function prepare(tx: VersionedTransaction, blockhash: string | null): VersionedT
   return new VersionedTransaction(msg)
 }
 
-async function statusOf(ctx: Ctx, signature: string): Promise<SignatureStatus | null> {
-  try {
-    const { value } = await withTimeout(() => ctx.conn.getSignatureStatuses([signature]), ctx.rpcTimeoutMs)
-    return value[0] ?? null
-  } catch {
-    return null
-  }
-}
-
-async function blockHeight(ctx: Ctx): Promise<number | null> {
-  try {
-    return await withTimeout(() => ctx.conn.getBlockHeight('confirmed'), ctx.rpcTimeoutMs)
-  } catch {
-    return null
-  }
-}
-
 /** Landed for good (with or without an error) at confirmed commitment or better. */
 const isSettled = (st: SignatureStatus | null): st is SignatureStatus =>
   st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized'
+
+/** One poll tick as seen by one signature. A failed or timed-out call reads as null. */
+export interface PollTick {
+  status: SignatureStatus | null
+  /** The block height read in that tick; null when not asked for or when the call failed. */
+  height: number | null
+}
+
+export interface StatusPoller {
+  /** Waits for the next tick; `withHeight` asks for the block height too. */
+  next(signature: string, withHeight: boolean): Promise<PollTick>
+}
+
+/**
+ * One poll loop shared by every transaction being landed in a run. Each tick waits `pollMs`, then
+ * asks for every signature waiting at that moment in one getSignatureStatuses call (per 256
+ * signatures) and reads the block height at most once, only if a waiter that asked for it is
+ * still unsettled. N transactions in flight therefore cost one status call per tick, not N.
+ */
+export function createStatusPoller(
+  conn: Connection,
+  o: { pollMs: number; sleep: (ms: number) => Promise<void>; rpcTimeoutMs: number },
+): StatusPoller {
+  type Waiter = { signature: string; withHeight: boolean; resolve: (t: PollTick) => void; reject: (e: unknown) => void }
+  let waiting: Waiter[] = []
+  let running = false
+
+  const statuses = async (signatures: string[]) => {
+    const out = new Map<string, SignatureStatus | null>()
+    for (let k = 0; k < signatures.length; k += MAX_STATUSES_PER_CALL) {
+      const part = signatures.slice(k, k + MAX_STATUSES_PER_CALL)
+      try {
+        const { value } = await withTimeout(() => conn.getSignatureStatuses(part), o.rpcTimeoutMs)
+        part.forEach((sig, j) => out.set(sig, value[j] ?? null))
+      } catch {
+        // transient: these signatures read as unknown in this tick
+      }
+    }
+    return out
+  }
+
+  const blockHeight = async () => {
+    try {
+      return await withTimeout(() => conn.getBlockHeight('confirmed'), o.rpcTimeoutMs)
+    } catch {
+      return null
+    }
+  }
+
+  const loop = async () => {
+    running = true
+    let batch: Waiter[] = []
+    try {
+      while (waiting.length > 0) {
+        await o.sleep(o.pollMs)
+        batch = waiting
+        waiting = []
+        const found = await statuses([...new Set(batch.map((w) => w.signature))])
+        const statusOf = (w: Waiter) => found.get(w.signature) ?? null
+        const height = batch.some((w) => w.withHeight && !isSettled(statusOf(w))) ? await blockHeight() : null
+        for (const w of batch) w.resolve({ status: statusOf(w), height: w.withHeight ? height : null })
+        batch = []
+      }
+    } catch (e) {
+      // Unexpected (e.g. the sleep threw): every waiter fails, and its landing job reports it.
+      for (const w of [...batch, ...waiting]) w.reject(e)
+      waiting = []
+    } finally {
+      running = false
+    }
+  }
+
+  return {
+    next(signature, withHeight) {
+      return new Promise<PollTick>((resolve, reject) => {
+        waiting.push({ signature, withHeight, resolve, reject })
+        if (!running) void loop()
+      })
+    },
+  }
+}
 
 function settle(ctx: Ctx, i: number, st: SignatureStatus, signature: string): void {
   if (st.err) {
@@ -208,13 +274,11 @@ async function sendViaRpc(ctx: Ctx, i: number, tx: VersionedTransaction, lastVal
 
   await broadcast()
   for (let n = 0; n < MAX_RPC_POLLS; n++) {
-    await ctx.sleep(ctx.pollMs)
-    const st = await statusOf(ctx, signature)
+    const { status: st, height } = await ctx.poller.next(signature, true)
     if (isSettled(st)) return settle(ctx, i, st, signature)
-    const height = await blockHeight(ctx)
     if (height !== null && height > lastValidBlockHeight) {
-      // It can no longer land; one last look in case it landed right before expiry.
-      const last = await statusOf(ctx, signature)
+      // It can no longer land; one last look (next tick) in case it landed right before expiry.
+      const { status: last } = await ctx.poller.next(signature, false)
       if (isSettled(last)) return settle(ctx, i, last, signature)
       return ctx.update(i, { status: 'failed', signature, error: TX_ERROR.expired })
     }
@@ -231,8 +295,7 @@ async function watchUnknown(ctx: Ctx, i: number, signature: string | undefined) 
   }
   const polls = Math.max(1, Math.ceil(ctx.unknownWindowMs / Math.max(1, ctx.pollMs)))
   for (let n = 0; n < polls; n++) {
-    await ctx.sleep(ctx.pollMs)
-    const st = await statusOf(ctx, signature)
+    const { status: st } = await ctx.poller.next(signature, false)
     if (isSettled(st)) return settle(ctx, i, st, signature)
   }
   ctx.update(i, { status: 'failed', signature, error: TX_ERROR.outcomeUnknown })
@@ -440,14 +503,20 @@ export async function executePlans(
       // a UI callback error must not interrupt transactions in flight
     }
   }
+  const pollMs = opts.pollMs ?? 2000
+  const rpcTimeoutMs = opts.rpcTimeoutMs ?? 15_000
   const ctx: Ctx = {
     conn,
     jup,
-    pollMs: opts.pollMs ?? 2000,
-    sleep: opts.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
+    pollMs,
+    poller: createStatusPoller(conn, {
+      pollMs,
+      sleep: opts.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
+      rpcTimeoutMs,
+    }),
     unknownWindowMs: opts.jupiterUnknownWindowMs ?? 30_000,
     executeTimeoutMs: opts.executeTimeoutMs ?? 30_000,
-    rpcTimeoutMs: opts.rpcTimeoutMs ?? 15_000,
+    rpcTimeoutMs,
     sign: makeSign(opts.signTimeoutMs ?? 300_000),
     update,
     isFinal,
