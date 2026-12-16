@@ -97,15 +97,35 @@ function isSolanaAddress(s: string): boolean {
   }
 }
 
-export function parseAddressList(text: string): { solana: string[]; evm: string[]; invalid: string[] } {
+function decodesTo64(token: string): boolean {
+  try {
+    return bs58.decode(token).length === 64
+  } catch {
+    return false
+  }
+}
+
+export function parseAddressList(text: string): {
+  solana: string[]
+  evm: string[]
+  invalid: string[]
+  secretDetected?: true
+} {
+  const tokens = text.split(/[\s,]+/).filter(Boolean)
+  const isAddress = (t: string) => EVM_RE.test(t) || isSolanaAddress(t)
+  const looksSecret =
+    text.trim().startsWith('[') ||
+    tokens.some(decodesTo64) ||
+    (tokens.filter((t) => /^[a-z]+$/i.test(t)).length >= 12 && !tokens.some(isAddress))
+  if (looksSecret) return { solana: [], evm: [], invalid: [], secretDetected: true }
+
   const solana = new Set<string>()
   const evm = new Set<string>()
   const invalid = new Set<string>()
-  for (const token of text.split(/[\s,]+/)) {
-    if (!token) continue
+  for (const token of tokens) {
     if (EVM_RE.test(token)) evm.add(token)
     else if (isSolanaAddress(token)) solana.add(token)
-    else invalid.add(token)
+    else invalid.add(token.length > 12 ? token.slice(0, 6) + '\u2026' : token)
   }
   return { solana: [...solana], evm: [...evm], invalid: [...invalid] }
 }

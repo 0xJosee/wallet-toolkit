@@ -49,4 +49,20 @@ describe('parseAddressList', () => {
     const evm = '0x52908400098527886E0F7030069857D2E4169EE7'
     expect(parseAddressList(`${sol}, ${evm}\nnope ${sol}`)).toEqual({ solana: [sol], evm: [evm], invalid: ['nope'] })
   })
+  it('never echoes secrets', () => {
+    const sol = 'So11111111111111111111111111111111111111112'
+    const empty = { solana: [], evm: [], invalid: [], secretDetected: true }
+    const r1 = parseAddressList(`${sol} ${b58}`)
+    expect(r1).toEqual(empty)
+    expect(JSON.stringify(r1)).not.toContain(b58)
+    const arr = JSON.stringify(Array.from(kp.secretKey))
+    const r2 = parseAddressList(arr)
+    expect(r2).toEqual(empty)
+    expect(JSON.stringify(r2)).not.toContain(arr)
+    const words = 'abandon '.repeat(11) + 'about'
+    expect(parseAddressList(words)).toEqual(empty)
+    const r3 = parseAddressList('abcdefghijklmnopqrst')
+    expect(r3).toEqual({ solana: [], evm: [], invalid: ['abcdef\u2026'] })
+    expect('secretDetected' in r3).toBe(false)
+  })
 })
