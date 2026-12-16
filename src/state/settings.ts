@@ -75,14 +75,18 @@ export const useSettings = create<SettingsState>()(
     {
       name: "wt-settings-v1",
       partialize: (s) => ({ settings: s.settings }),
-      merge: (persisted, current) => ({
-        ...current,
-        settings: {
-          ...DEFAULT_SETTINGS,
-          ...((persisted as { settings?: Partial<Settings> } | undefined)
-            ?.settings ?? {}),
-        },
-      }),
+      merge: (persisted, current) => {
+        const stored = (persisted as { settings?: unknown } | undefined)
+          ?.settings;
+        const patch =
+          stored && typeof stored === "object" && !Array.isArray(stored)
+            ? (stored as Partial<Settings>)
+            : {};
+        return {
+          ...current,
+          settings: applyPatch({ ...DEFAULT_SETTINGS }, patch),
+        };
+      },
     },
   ),
 );

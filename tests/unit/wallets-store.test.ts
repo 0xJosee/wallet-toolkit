@@ -185,4 +185,32 @@ describe("useSettings", () => {
     );
     expect(typeof useSettings.getState().update).toBe("function");
   });
+
+  it("validates a tampered persisted blob on rehydrate", async () => {
+    const load = async (settings: unknown) => {
+      localStorage.setItem(
+        "wt-settings-v1",
+        JSON.stringify({ state: { settings }, version: 0 }),
+      );
+      await useSettings.persist.rehydrate();
+      return useSettings.getState().settings as unknown as Record<
+        string,
+        unknown
+      >;
+    };
+    const s = await load({
+      customSolRpc: "https://evil.com",
+      dustUsd: "x",
+      jupiterRps: 0,
+      priorityLevel: "Ultra",
+      foo: 1,
+    });
+    expect(s.customSolRpc).toBeNull();
+    expect(s.dustUsd).toBe(DEFAULT_SETTINGS.dustUsd);
+    expect(s.jupiterRps).toBe(DEFAULT_SETTINGS.jupiterRps);
+    expect(s.priorityLevel).toBe(DEFAULT_SETTINGS.priorityLevel);
+    expect("foo" in s).toBe(false);
+    expect(await load("garbage")).toEqual(DEFAULT_SETTINGS);
+    expect(await load(null)).toEqual(DEFAULT_SETTINGS);
+  });
 });
