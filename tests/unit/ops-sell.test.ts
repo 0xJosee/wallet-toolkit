@@ -7,9 +7,10 @@ import {
   type Connection,
 } from '@solana/web3.js'
 import { describe, expect, it, vi } from 'vitest'
+import { en } from '@/lib/i18n'
 import { ORDER_MAX_AGE_MS, USDC_MINT, WSOL_MINT } from '@/config/constants'
 import type { JupOrder, JupiterClient } from '@/solana/jupiter'
-import { chunkSells, quoteSells, refreshStale, type SellRequest } from '@/solana/ops/sell'
+import { chunkSells, quoteSells, refreshStale, sellErrorText, type SellRequest } from '@/solana/ops/sell'
 import type { PlannedTx } from '@/solana/types'
 import orderFixture from '../fixtures/jup-order.json'
 import quoteOnlyFixture from '../fixtures/jup-order-quote-only.json'
@@ -17,6 +18,7 @@ import quoteOnlyFixture from '../fixtures/jup-order-quote-only.json'
 const owner = Keypair.generate().publicKey
 const MINT = Keypair.generate().publicKey.toBase58()
 const MINT2 = Keypair.generate().publicKey.toBase58()
+const TOKEN_ACCOUNT = Keypair.generate().publicKey.toBase58()
 const BLOCKHASH = Keypair.generate().publicKey.toBase58()
 
 // The captured fixture carries a placeholder transaction, so a real one is built here.
@@ -46,6 +48,7 @@ function order(over: Partial<JupOrder> = {}): JupOrder {
 const req = (mint = MINT, over: Partial<SellRequest> = {}): SellRequest => ({
   owner: owner.toBase58(),
   mint,
+  tokenAccount: TOKEN_ACCOUNT,
   rawAmount: BigInt(orderFixture.inAmount),
   label: 'TOK',
   usdValue: 1,
@@ -57,18 +60,61 @@ function fakeJup(impl: JupiterClient['getOrder']) {
   return { jup: { getOrder } as unknown as JupiterClient, getOrder }
 }
 
-function fakeConn(err: unknown = null) {
+const MINT_KEY = Keypair.generate().publicKey
+const OTHER_KEY = Keypair.generate().publicKey
+
+function tokenData(o: { owner?: Uint8Array; amount: bigint; delegate?: Uint8Array; closeAuth?: Uint8Array; state?: number }) {
+  const d = new Uint8Array(165)
+  d.set(MINT_KEY.toBytes(), 0)
+  d.set(o.owner ?? owner.toBytes(), 32)
+  new DataView(d.buffer).setBigUint64(64, o.amount, true)
+  if (o.delegate) {
+    d[72] = 1
+    d.set(o.delegate, 76)
+  }
+  d[108] = o.state ?? 1
+  if (o.closeAuth) {
+    d[129] = 1
+    d.set(o.closeAuth, 133)
+  }
+  return d
+}
+
+type Acct = { lamports: number; data: Uint8Array } | null
+const b64 = (d: Uint8Array) => Buffer.from(d).toString('base64')
+
+function fakeConn(
+  err: unknown = null,
+  o: { pre?: Acct[]; post?: Acct[] | null } = {},
+) {
+  const pre = o.pre ?? [
+    { lamports: 1_000_000_000, data: new Uint8Array(0) },
+    { lamports: 2_039_280, data: tokenData({ amount: 5_000_000n }) },
+  ]
+  const post =
+    o.post === undefined
+      ? [
+          { lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) },
+          { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }) },
+        ]
+      : o.post
   const simulateTransaction = vi.fn(async (_tx: VersionedTransaction, _cfg?: unknown) => ({
     context: { slot: 1 },
-    value: { err, logs: ['log'], unitsConsumed: 5000 },
+    value: {
+      err,
+      logs: ['log'],
+      unitsConsumed: 5000,
+      accounts: post?.map((a) => (a ? { lamports: a.lamports, data: [b64(a.data), 'base64'], owner: '', executable: false } : null)) ?? null,
+    },
   }))
-  return { conn: { simulateTransaction } as unknown as Connection, simulateTransaction }
+  const getMultipleAccountsInfo = vi.fn(async (_keys: unknown, _c?: unknown) => pre)
+  return { conn: { simulateTransaction, getMultipleAccountsInfo } as unknown as Connection, simulateTransaction, getMultipleAccountsInfo }
 }
 
 describe('quoteSells', () => {
   it('builds a jupiter plan, simulates without replacing the blockhash, and asks USDC when requested', async () => {
     const { jup, getOrder } = fakeJup(async () => order())
-    const { conn, simulateTransaction } = fakeConn()
+    const { conn, simulateTransaction, getMultipleAccountsInfo } = fakeConn()
     const [p] = await quoteSells(jup, conn, [req()], USDC_MINT, 50, () => 123)
     expect(getOrder).toHaveBeenCalledWith({
       inputMint: MINT,
@@ -81,7 +127,9 @@ describe('quoteSells', () => {
       sigVerify: false,
       replaceRecentBlockhash: false,
       commitment: 'confirmed',
+      accounts: { encoding: 'base64', addresses: [owner.toBase58(), TOKEN_ACCOUNT] },
     })
+    expect(getMultipleAccountsInfo.mock.calls[0][1]).toBe('confirmed')
     const plan = p as PlannedTx
     expect(plan).toMatchObject({
       owner: owner.toBase58(),
@@ -101,6 +149,7 @@ describe('quoteSells', () => {
         inAmount: '1000000',
         outAmount: orderFixture.outAmount,
         gasless: false,
+        tokenAccount: TOKEN_ACCOUNT,
       },
     })
     expect(plan.actions).toEqual([
@@ -136,16 +185,39 @@ describe('quoteSells', () => {
     const same = req(WSOL_MINT)
     const out = await quoteSells(jup, conn, [req(), req(MINT2), bad, same], WSOL_MINT, null)
     expect((out[0] as PlannedTx).via).toBe('jupiter')
-    expect(out[1]).toEqual({ req: req(MINT2), error: 'No route' })
+    expect(out[1]).toEqual({ req: req(MINT2), error: 'order_failed' })
     expect(out[2]).toEqual({ req: bad, error: 'invalid_request' })
     expect(out[3]).toEqual({ req: same, error: 'invalid_request' })
     expect(getOrder).toHaveBeenCalledTimes(2)
   })
 
-  it('falls back to order_failed for an error without a message', async () => {
+  it('never leaks Jupiter error text into the result', async () => {
     const { conn } = fakeConn()
-    const [r] = await quoteSells(fakeJup(async () => Promise.reject(new Error(''))).jup, conn, [req()], WSOL_MINT, null)
+    const [r] = await quoteSells(fakeJup(async () => Promise.reject(new Error('secret upstream text'))).jup, conn, [req()], WSOL_MINT, null)
     expect(r).toMatchObject({ error: 'order_failed' })
+  })
+
+  it('rejects a non-gasless order whose fee payer is not the owner', async () => {
+    const tx = makeTx(owner)
+    // owner signs but is not account 0: payer is another signer
+    const other = Keypair.generate().publicKey
+    const msg = new TransactionMessage({
+      payerKey: other,
+      recentBlockhash: BLOCKHASH,
+      instructions: [SystemProgram.transfer({ fromPubkey: owner, toPubkey: other, lamports: 1 })],
+    }).compileToV0Message()
+    const t2 = Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
+    expect(tx).not.toBe(t2)
+    const { conn } = fakeConn()
+    const [r] = await quoteSells(fakeJup(async () => order({ transaction: t2 })).jup, conn, [req()], WSOL_MINT, null)
+    expect(r).toMatchObject({ error: 'order_invalid' })
+  })
+
+  it('stamps orderFetchedAt when the order arrives, before simulation', async () => {
+    const { conn, simulateTransaction } = fakeConn()
+    const now = () => (simulateTransaction.mock.calls.length > 0 ? 99 : 10)
+    const [r] = await quoteSells(fakeJup(async () => order()).jup, conn, [req()], WSOL_MINT, null, now)
+    expect((r as PlannedTx).orderFetchedAt).toBe(10)
   })
 
   it('rejects an order whose transaction the owner does not sign', async () => {
@@ -169,6 +241,55 @@ describe('quoteSells', () => {
     const { jup } = fakeJup(async () => order({ transaction: quoteOnlyFixture.transaction ?? '' }))
     const [r] = await quoteSells(jup, fakeConn().conn, [req()], WSOL_MINT, null)
     expect(r).toMatchObject({ error: 'order_unavailable' })
+  })
+
+  describe('post-state safety', () => {
+    const unsafe = async (c: ReturnType<typeof fakeConn>) => {
+      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+      expect(r).toEqual({ req: req(), error: 'order_unsafe' })
+    }
+    const ownerAcct = (lamports: number): Acct => ({ lamports, data: new Uint8Array(0) })
+    const tokAcct = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d })
+
+    it('rejects a SOL drain beyond fee plus rent allowance', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000 - 5200 - 4_078_560 - 1), tokAcct(tokenData({ amount: 4_000_000n }))] }))
+    })
+    it('allows a SOL decrease within the allowance and any increase', async () => {
+      for (const l of [1_000_000_000 - 5200 - 4_078_560, 2_000_000_000]) {
+        const c = fakeConn(null, { post: [ownerAcct(l), tokAcct(tokenData({ amount: 4_000_000n }))] })
+        const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+        expect((r as PlannedTx).via).toBe('jupiter')
+      }
+    })
+    it('rejects the wrong amount debited', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), tokAcct(tokenData({ amount: 3_000_000n }))] }))
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), tokAcct(tokenData({ amount: 5_000_000n }))] }))
+    })
+    it('rejects a delegate being set', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), tokAcct(tokenData({ amount: 4_000_000n, delegate: OTHER_KEY.toBytes() }))] }))
+    })
+    it('rejects a close authority being set', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), tokAcct(tokenData({ amount: 4_000_000n, closeAuth: OTHER_KEY.toBytes() }))] }))
+    })
+    it('rejects the token account owner changing', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), tokAcct(tokenData({ amount: 4_000_000n, owner: OTHER_KEY.toBytes() }))] }))
+    })
+    it('rejects the token account being closed', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000), null] }))
+    })
+    it('rejects a missing token account before simulating', async () => {
+      const c = fakeConn(null, { pre: [ownerAcct(1_000_000_000), null] })
+      await unsafe(c)
+      expect(c.simulateTransaction).not.toHaveBeenCalled()
+    })
+    it('rejects when the simulation returns no post-state', async () => {
+      await unsafe(fakeConn(null, { post: null }))
+    })
+    it('does not check post-state when the simulation failed', async () => {
+      const c = fakeConn({ InstructionError: [0, 'Custom'] }, { post: null })
+      const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
+      expect((r as PlannedTx).simulation.ok).toBe(false)
+    })
   })
 
   it('keeps a plan with a failed simulation instead of converting it to an error', async () => {
@@ -201,6 +322,7 @@ describe('refreshStale', () => {
       taker: owner.toBase58(),
       slippageBps: 100,
     })
+    expect(out[0].sell?.tokenAccount).toBe(TOKEN_ACCOUNT)
     expect(out[0].jupiterRequestId).toBe('new-id')
     expect(out[0].orderFetchedAt).toBe(NOW)
     expect(out[0].id).not.toBe(stale.id)
@@ -223,7 +345,7 @@ describe('refreshStale', () => {
       throw new Error('No route')
     })
     const [out] = await refreshStale(jup, fakeConn().conn, [stale], NOW)
-    expect(out).toEqual({ ...stale, simulation: { ok: false, error: 'No route', logs: [] } })
+    expect(out).toEqual({ ...stale, simulation: { ok: false, error: 'order_failed', logs: [] } })
   })
 
   it('returns rpc plans and plans without a sell request untouched', async () => {
@@ -235,6 +357,15 @@ describe('refreshStale', () => {
     expect(out[0]).toBe(rpc)
     expect(out[1]).toBe(noSell)
     expect(getOrder).not.toHaveBeenCalled()
+  })
+})
+
+describe('sellErrorText', () => {
+  it('maps every code to English text and falls back to the generic error', () => {
+    for (const c of ['invalid_request', 'order_failed', 'order_unavailable', 'order_invalid', 'order_unsafe']) {
+      expect(sellErrorText(c)).not.toBe(sellErrorText('nope'))
+    }
+    expect(sellErrorText('nope')).toBe(en['tx.err.generic'])
   })
 })
 

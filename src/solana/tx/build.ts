@@ -23,23 +23,44 @@ function errorText(err: unknown): string {
   }
 }
 
-export async function simulateTx(
+export type SimAccount = { lamports: number; data: Uint8Array } | null
+
+/** Simulates and, when `addresses` is given, also returns the post-simulation state of those accounts. */
+export async function simulateTxWithState(
   conn: Connection,
   tx: VersionedTransaction,
-  opts: { replaceRecentBlockhash: boolean },
-): Promise<SimResult> {
+  opts: { replaceRecentBlockhash: boolean; addresses?: string[] },
+): Promise<{ sim: SimResult; accounts: SimAccount[] | null }> {
   try {
     const { value } = await conn.simulateTransaction(tx, {
       sigVerify: false,
       replaceRecentBlockhash: opts.replaceRecentBlockhash,
       commitment: 'confirmed',
+      ...(opts.addresses ? { accounts: { encoding: 'base64' as const, addresses: opts.addresses } } : {}),
     })
-    if (value.err) return { ok: false, error: errorText(value.err), logs: value.logs ?? [] }
+    const accounts =
+      value.accounts?.map((a) =>
+        a
+          ? {
+              lamports: a.lamports,
+              data: Uint8Array.from(atob(Array.isArray(a.data) ? a.data[0] : String(a.data)), (c) => c.charCodeAt(0)),
+            }
+          : null,
+      ) ?? null
+    if (value.err) return { sim: { ok: false, error: errorText(value.err), logs: value.logs ?? [] }, accounts }
     // Without a reported figure, keep the full budget rather than risk running out of CU.
-    return { ok: true, unitsConsumed: value.unitsConsumed ?? MAX_CU }
+    return { sim: { ok: true, unitsConsumed: value.unitsConsumed ?? MAX_CU }, accounts }
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e), logs: [] }
+    return { sim: { ok: false, error: e instanceof Error ? e.message : String(e), logs: [] }, accounts: null }
   }
+}
+
+export async function simulateTx(
+  conn: Connection,
+  tx: VersionedTransaction,
+  opts: { replaceRecentBlockhash: boolean },
+): Promise<SimResult> {
+  return (await simulateTxWithState(conn, tx, opts)).sim
 }
 
 /** compileToV0Message throws for absurd inputs (e.g. > 256 account keys). */

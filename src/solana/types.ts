@@ -42,6 +42,7 @@ export interface PlannedTx {
   /** Original sell request and Jupiter's quote; set on `via: 'jupiter'` plans. */
   sell?: {
     mint: string
+    tokenAccount: string
     rawAmount: bigint
     outputMint: string
     slippageBps: number | null

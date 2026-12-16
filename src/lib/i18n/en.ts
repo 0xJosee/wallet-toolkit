@@ -25,4 +25,9 @@ export const en = {
     'The wallet changed this transaction and the changed version would fail, so it was not sent.',
   'tx.err.badSignature': 'A signature on this transaction is not valid, so it was not sent. Try again.',
   'tx.err.generic': 'This transaction failed. Rescan the wallet and try again.',
+  'sell.err.invalid_request': 'This sale request is not valid.',
+  'sell.err.order_failed': 'Could not get a swap order for this token. It may have no route. Try again later.',
+  'sell.err.order_unavailable': 'No swap could be prepared for this token, for example because the balance is too low.',
+  'sell.err.order_invalid': 'The swap order did not match this sale, so it was discarded.',
+  'sell.err.order_unsafe': 'The swap order would change more than the intended sale, so it was discarded.',
 } as const
