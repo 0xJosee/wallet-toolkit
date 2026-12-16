@@ -35,18 +35,30 @@ function makeTx(signer: Keypair['publicKey'], opts: { price?: number; limit?: nu
   return Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
 }
 
-// Gasless: a third party pays; the owner signs but is not account 0.
-function makeGaslessTx(): string {
+// Gasless: a third party pays; the owner signs but is not account 0. `writable` are extra writable accounts.
+function makeGaslessTx(writable: PublicKey[] = []): string {
   const payer = Keypair.generate().publicKey
   const msg = new TransactionMessage({
     payerKey: payer,
     recentBlockhash: BLOCKHASH,
-    instructions: [SystemProgram.transfer({ fromPubkey: owner, toPubkey: payer, lamports: 1 })],
+    instructions: [
+      SystemProgram.transfer({ fromPubkey: owner, toPubkey: payer, lamports: 1 }),
+      ...(writable.length
+        ? [
+            new TransactionInstruction({
+              programId: Keypair.generate().publicKey,
+              keys: writable.map((w) => ({ pubkey: w, isSigner: false, isWritable: true })),
+              data: Buffer.alloc(1),
+            }),
+          ]
+        : []),
+    ],
   }).compileToV0Message()
   return Buffer.from(new VersionedTransaction(msg).serialize()).toString('base64')
 }
 
 // Owner is the payer; `hidden` is writable and only reachable through a lookup table.
+// Same compute budget as `order()` (fee 5200), so the default post-state fits it exactly.
 function makeLookupTx(hidden: PublicKey[]): { tx: string; table: AddressLookupTableAccount } {
   const table = new AddressLookupTableAccount({
     key: Keypair.generate().publicKey,
@@ -56,6 +68,8 @@ function makeLookupTx(hidden: PublicKey[]): { tx: string; table: AddressLookupTa
     payerKey: owner,
     recentBlockhash: BLOCKHASH,
     instructions: [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 200_000 }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1000 }),
       new TransactionInstruction({
         programId: Keypair.generate().publicKey,
         keys: [
@@ -249,11 +263,14 @@ describe('quoteSells', () => {
   })
 
   it('charges no fee for gasless orders and nothing extra without compute budget', async () => {
-    const { conn } = fakeConn()
+    const soldPost = { lamports: 2_039_280, data: tokenData({ amount: 4_000_000n }), owner: TOKEN_PROGRAM }
+    // Gasless: the payer covers the fee, so the owner's SOL is unchanged.
+    const { conn } = fakeConn(null, { post: [{ lamports: 1_000_000_000, data: new Uint8Array(0) }, soldPost] })
     const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, conn, [req()], WSOL_MINT, null)
     expect((g as PlannedTx).estFeeLamports).toBe(0n)
     const plain = order({ transaction: makeTx(owner) })
-    const [n] = await quoteSells(fakeJup(async () => plain).jup, conn, [req()], WSOL_MINT, null)
+    const paid5000 = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5000, data: new Uint8Array(0) }, soldPost] })
+    const [n] = await quoteSells(fakeJup(async () => plain).jup, paid5000.conn, [req()], WSOL_MINT, null)
     expect((n as PlannedTx).estFeeLamports).toBe(5000n)
   })
 
@@ -333,11 +350,11 @@ describe('quoteSells', () => {
     const ownerAcct = (lamports: number): Acct => ({ lamports, data: new Uint8Array(0) })
     const tokAcct = (d: Uint8Array): Acct => ({ lamports: 2_039_280, data: d, owner: TOKEN_PROGRAM })
 
-    it('rejects a SOL drain beyond fee plus rent allowance', async () => {
-      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000 - 5200 - 4_078_560 - 1), tokAcct(tokenData({ amount: 4_000_000n }))] }))
+    it('rejects a SOL drain of 1 lamport beyond the fee when no account is created', async () => {
+      await unsafe(fakeConn(null, { post: [ownerAcct(1_000_000_000 - 5200 - 1), tokAcct(tokenData({ amount: 4_000_000n }))] }))
     })
-    it('allows a SOL decrease within the allowance and any increase', async () => {
-      for (const l of [1_000_000_000 - 5200 - 4_078_560, 2_000_000_000]) {
+    it('allows a SOL decrease of exactly the fee and any increase', async () => {
+      for (const l of [1_000_000_000 - 5200, 2_000_000_000]) {
         const c = fakeConn(null, { post: [ownerAcct(l), tokAcct(tokenData({ amount: 4_000_000n }))] })
         const [r] = await quoteSells(fakeJup(async () => order()).jup, c.conn, [req()], WSOL_MINT, null)
         expect((r as PlannedTx).via).toBe('jupiter')
@@ -481,20 +498,20 @@ describe('quoteSells', () => {
           post: [post, sold()],
         })
       const assign = mkOwner({ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0), owner: TOKEN_PROGRAM })
-      expect(await run(assign, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(await run(assign, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
       const alloc = mkOwner({ lamports: 1_000_000_000 - 5200, data: new Uint8Array(10), owner: SYSTEM })
-      expect(await run(alloc, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(await run(alloc, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
       const none = fakeConn(null, { pre: [null, other(tokenData({ amount: 5_000_000n }))], post: [{ lamports: 1, data: new Uint8Array(0), owner: TOKEN_PROGRAM }, sold()] })
       const [g] = await quoteSells(fakeJup(async () => order({ gasless: true, transaction: makeGaslessTx() })).jup, none.conn, [req()], WSOL_MINT, null)
       expect(g).toEqual({ req: req(), error: 'order_unsafe' })
     })
     it('rejects a sold token account moved to another program owner or with delegatedAmount changed', async () => {
       const moved = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) }, { lamports: 1, data: tokenData({ amount: 4_000_000n }), owner: SYSTEM }] })
-      expect(await run(moved, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(await run(moved, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
       const d = tokenData({ amount: 4_000_000n })
       d[121] = 1
       const dm = fakeConn(null, { post: [{ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) }, other(d)] })
-      expect(await run(dm, makeTx(owner))).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(await run(dm, order().transaction)).toEqual({ req: req(), error: 'order_unsafe' })
     })
     it('rejects a lookup table address that is not a lookup table, and reports RPC errors as network', async () => {
       const { tx } = makeLookupTx([OTHER_TOK])
@@ -514,11 +531,163 @@ describe('quoteSells', () => {
       expect((await quoteSells(jup, c.conn, [bad], WSOL_MINT, null))[0]).toEqual({ req: bad, error: 'invalid_request' })
       expect(getOrder).not.toHaveBeenCalled()
     })
-    it('uses the runtime default CU limit when only a price is set', async () => {
-      // one non-budget instruction -> 200_000 CU; 5_000_000 micro-lamports/CU -> 1_000_000 lamports
+    it('rejects a priority price without a compute-unit limit before simulating', async () => {
+      const c = fakeConn()
       const tx = makeTx(owner, { price: 5_000_000 })
-      const [r] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, fakeConn().conn, [req()], WSOL_MINT, null)
-      expect((r as PlannedTx).estFeeLamports).toBe(1_005_000n)
+      const [r] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, c.conn, [req()], WSOL_MINT, null)
+      expect(r).toEqual({ req: req(), error: 'order_unsafe' })
+      expect(c.simulateTransaction).not.toHaveBeenCalled()
+    })
+    it('caps the compute-unit limit at the runtime maximum when estimating the fee', async () => {
+      // The runtime clamps the limit to 1_400_000: 5000 + ceil(2000 * 1_400_000 / 1e6) = 7800.
+      const tx = makeTx(owner, { price: 2000, limit: 4_294_967_295 })
+      const withDrop = (drop: number) => fakeConn(null, { post: [{ lamports: 1_000_000_000 - drop, data: new Uint8Array(0) }, sold()] })
+      const [a] = await quoteSells(fakeJup(async () => order({ transaction: tx })).jup, withDrop(7800).conn, [req()], WSOL_MINT, null)
+      expect((a as PlannedTx).estFeeLamports).toBe(7800n)
+      // Uncapped, the estimate would be ~8.6M lamports and hide a skim of that size.
+      expect(await run(withDrop(7800 + 1_000_000), tx)).toEqual({ req: req(), error: 'order_unsafe' })
+    })
+
+    describe('accounts that become user token accounts', () => {
+      const START = 1_000_000_000
+      const FEE = 5200
+      const RENT = 2_039_280
+      const prefunded = (): Acct => ({ lamports: 1_000_000, data: new Uint8Array(0), owner: SYSTEM })
+      // OTHER_TOK behind a lookup table with the given pre/post state; owner ends with `ownerPost` lamports.
+      const withOwnerPost = (ownerPost: number, pre: Acct, post: Acct) => {
+        const { tx, table } = makeLookupTx([OTHER_TOK])
+        const c = fakeConn(null, {
+          tables: [table],
+          extraPre: pre ? { [OTHER_TOK.toBase58()]: pre } : {},
+          extraPost: { [OTHER_TOK.toBase58()]: post },
+          post: [{ lamports: ownerPost, data: new Uint8Array(0) }, sold()],
+        })
+        return { c, tx }
+      }
+
+      it('rejects a delegate on a user token account created at a pre-funded address', async () => {
+        const { c, tx } = referencing(prefunded(), other(tokenData({ amount: 900n, delegate: OTHER_KEY.toBytes() })))
+        expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      })
+      it('rejects an attacker token account handed to the user with its close authority', async () => {
+        const pre = other(tokenData({ amount: 0n, owner: OTHER_KEY.toBytes(), closeAuth: OTHER_KEY.toBytes() }))
+        const post = other(tokenData({ amount: 900n, closeAuth: OTHER_KEY.toBytes() }))
+        const { c, tx } = referencing(pre, post)
+        expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      })
+      it('accepts a clean user token account created at a pre-funded address, owner paying the top-up', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - (RENT - 1_000_000), prefunded(), other(tokenData({ amount: 900n })))
+        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      })
+      it('rejects an owner SOL drop of 1 lamport beyond the fee plus new-account rent', async () => {
+        const created = other(tokenData({ amount: 900n }))
+        const fresh = withOwnerPost(START - FEE - RENT - 1, null, created)
+        expect(await run(fresh.c, fresh.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+        // At a pre-funded address only the top-up counts, not the full rent.
+        const topUp = withOwnerPost(START - FEE - RENT, prefunded(), created)
+        expect(await run(topUp.c, topUp.tx)).toEqual({ req: req(), error: 'order_unsafe' })
+      })
+      it('accepts a sale that creates the user output ATA from the owner SOL', async () => {
+        const { c, tx } = withOwnerPost(START - FEE - RENT, null, other(tokenData({ amount: 900n })))
+        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      })
+      it('accepts a Token-2022 output ATA with extensions created from the owner SOL', async () => {
+        // 170 bytes: base, account type 2 (Account), ImmutableOwner (type 7, length 0); rent (128 + 170) * 6960.
+        const d = new Uint8Array(170)
+        d.set(tokenData({ amount: 900n }), 0)
+        d[165] = 2
+        d[166] = 7
+        const t22Rent = 2_074_080
+        const ata: Acct = { lamports: t22Rent, data: d, owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb' }
+        const { c, tx } = withOwnerPost(START - FEE - t22Rent, null, ata)
+        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      })
+      it('does not credit owner SOL moved into a multisig crafted to look like a user token account', async () => {
+        // 355-byte Multisig: signers from byte 3 are attacker-chosen, so bytes 32..64 can equal the user's
+        // key, the delegate / close-authority tag bytes can be zero and byte 165 can read as "Account".
+        const d = new Uint8Array(355)
+        d[0] = 1
+        d[1] = 11
+        d[2] = 1
+        d.set(owner.toBytes(), 32)
+        d[165] = 2
+        d.set(OTHER_KEY.toBytes(), 3 + 32 * 10)
+        const skim = 500_000_000
+        for (const program of [TOKEN_PROGRAM, 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb']) {
+          const multisig: Acct = { lamports: 3_361_680 + skim, data: d, owner: program }
+          const { c, tx } = withOwnerPost(START - FEE - 3_361_680 - skim, null, multisig)
+          expect(await run(c, tx)).toEqual({ req: req(), error: 'order_unsafe' })
+        }
+      })
+      it('plans a gasless sale for a 0-SOL owner whose output ATA the payer creates', async () => {
+        const c = fakeConn(null, {
+          pre: [null, { lamports: RENT, data: tokenData({ amount: 5_000_000n }), owner: TOKEN_PROGRAM }],
+          post: [null, sold()],
+          extraPost: { [OTHER_TOK.toBase58()]: other(tokenData({ amount: 900n })) },
+        })
+        const gasless = order({ gasless: true, transaction: makeGaslessTx([OTHER_TOK]) })
+        const [r] = await quoteSells(fakeJup(async () => gasless).jup, c.conn, [req()], WSOL_MINT, null)
+        expect((r as PlannedTx).estFeeLamports).toBe(0n)
+        expect(c.simulateTransaction.mock.calls[0][1]?.accounts?.addresses).toContain(OTHER_TOK.toBase58())
+      })
+    })
+
+    describe('Token-2022 extensions on user token accounts', () => {
+      const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+      const TRANSFER_FEE_AMOUNT = 2
+      const IMMUTABLE_OWNER = 7
+      const MEMO_TRANSFER = 8
+      const CPI_GUARD = 11
+      // Base layout, account-type byte (2 = Account) at 165, then TLV entries: type u16 LE, length u16 LE, value.
+      const withExt = (base: Uint8Array, entries: Array<[number, number[]]>) => {
+        const d = new Uint8Array(166 + entries.reduce((n, [, v]) => n + 4 + v.length, 0))
+        d.set(base, 0)
+        d[165] = 2
+        let i = 166
+        for (const [type, value] of entries) {
+          new DataView(d.buffer).setUint16(i, type, true)
+          new DataView(d.buffer).setUint16(i + 2, value.length, true)
+          d.set(value, i + 4)
+          i += 4 + value.length
+        }
+        return d
+      }
+      const t22 = (d: Uint8Array): Acct => ({ lamports: 2_074_080, data: d, owner: TOKEN_2022 })
+      const fee = (n: number) => [n, 0, 0, 0, 0, 0, 0, 0]
+      const unsafeResult = { req: req(), error: 'order_unsafe' }
+
+      it('rejects a CpiGuard-like extension byte flipped on another user token account or the sold one', async () => {
+        const ext = (amount: bigint, guard: number) => withExt(tokenData({ amount }), [[IMMUTABLE_OWNER, []], [CPI_GUARD, [guard]]])
+        const a = referencing(t22(ext(7n, 0)), t22(ext(7n, 1)))
+        expect(await run(a.c, a.tx)).toEqual(unsafeResult)
+        const b = fakeConn(null, {
+          pre: [{ lamports: 1_000_000_000, data: new Uint8Array(0) }, t22(ext(5_000_000n, 0))],
+          post: [{ lamports: 1_000_000_000 - 5200, data: new Uint8Array(0) }, t22(ext(4_000_000n, 1))],
+        })
+        expect(await run(b, order().transaction)).toEqual(unsafeResult)
+      })
+      it('rejects a user token account whose data length grows', async () => {
+        const pre = withExt(tokenData({ amount: 7n }), [[IMMUTABLE_OWNER, []]])
+        const post = withExt(tokenData({ amount: 7n }), [[IMMUTABLE_OWNER, []], [MEMO_TRANSFER, [1]]])
+        const { c, tx } = referencing(t22(pre), t22(post))
+        expect(await run(c, tx)).toEqual(unsafeResult)
+      })
+      it('accepts a TransferFeeAmount change on the output account', async () => {
+        const pre = withExt(tokenData({ amount: 7n }), [[IMMUTABLE_OWNER, []], [TRANSFER_FEE_AMOUNT, fee(0)], [CPI_GUARD, [0]]])
+        const post = withExt(tokenData({ amount: 900n }), [[IMMUTABLE_OWNER, []], [TRANSFER_FEE_AMOUNT, fee(5)], [CPI_GUARD, [0]]])
+        const { c, tx } = referencing(t22(pre), t22(post))
+        expect(((await run(c, tx)) as PlannedTx).via).toBe('jupiter')
+      })
+      it('requires every extension byte to stay equal when the TLV does not parse', async () => {
+        // TransferFeeAmount, then an entry whose declared length (50) runs past the end of the data.
+        const mk = (amount: bigint, withheld: number) => {
+          const d = withExt(tokenData({ amount }), [[TRANSFER_FEE_AMOUNT, fee(withheld)], [CPI_GUARD, [0]]])
+          new DataView(d.buffer).setUint16(166 + 4 + 8 + 2, 50, true)
+          return d
+        }
+        const { c, tx } = referencing(t22(mk(7n, 0)), t22(mk(900n, 5)))
+        expect(await run(c, tx)).toEqual(unsafeResult)
+      })
     })
 
     it('rejects a missing lookup table', async () => {

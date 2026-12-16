@@ -26,8 +26,6 @@ export type SellQuote = PlannedTx | { req: SellRequest; error: string }
 const LAMPORTS_PER_SIGNATURE = 5000n
 const SET_COMPUTE_UNIT_LIMIT = 2
 const SET_COMPUTE_UNIT_PRICE = 3
-/** Allowance for up to two token-account rents (2 x 2_039_280) the swap may legitimately fund. */
-const RENT_ALLOWANCE = 4_078_560n
 /** A sell whose estimated fee (signatures + priority) exceeds this is treated as hostile. */
 export const MAX_SELL_FEE_LAMPORTS = 10_000_000n
 const MAX_WRITABLE_ACCOUNTS = 64
@@ -36,8 +34,8 @@ const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
 const SYSTEM_PROGRAM = '11111111111111111111111111111111'
 const ADDRESS_LOOKUP_TABLE_PROGRAM = 'AddressLookupTab1e1111111111111111111111111'
-const MAX_DEFAULT_CU = 1_400_000
-const DEFAULT_CU_PER_IX = 200_000
+/** The runtime clamps any requested compute-unit limit to this. */
+const MAX_COMPUTE_UNIT_LIMIT = 1_400_000n
 
 const SELL_ERR = {
   invalid_request: en['sell.err.invalid_request'],
@@ -53,28 +51,30 @@ export function sellErrorText(code: string): string {
   return Object.hasOwn(SELL_ERR, code) ? SELL_ERR[code as keyof typeof SELL_ERR] : en['tx.err.generic']
 }
 
-/** Base signature fees plus the priority fee from the message's ComputeBudget instructions. */
-function estimateFee(tx: VersionedTransaction): bigint {
+/**
+ * Base signature fees plus the priority fee from the message's ComputeBudget instructions, with the
+ * limit clamped as the runtime does. This equals the runtime fee; signature-precompile instructions
+ * would make the real fee higher, which only makes the drain check stricter. A price without an
+ * explicit limit returns null: Jupiter always sets both, and the runtime default must not be guessed.
+ */
+function estimateFee(tx: VersionedTransaction): bigint | null {
   const msg = tx.message
   const keys = msg.staticAccountKeys
   const budgetProgram = ComputeBudgetProgram.programId.toBase58()
   let limit: bigint | undefined
   let price: bigint | undefined
-  let otherIxs = 0
   for (const ix of msg.compiledInstructions) {
-    if (keys[ix.programIdIndex]?.toBase58() !== budgetProgram) {
-      otherIxs++
-      continue
-    }
+    if (keys[ix.programIdIndex]?.toBase58() !== budgetProgram) continue
     const d = ix.data
     const view = new DataView(d.buffer, d.byteOffset, d.byteLength)
     if (d[0] === SET_COMPUTE_UNIT_LIMIT && d.length >= 5) limit = BigInt(view.getUint32(1, true))
     else if (d[0] === SET_COMPUTE_UNIT_PRICE && d.length >= 9) price = view.getBigUint64(1, true)
   }
-  // Without SetComputeUnitLimit the runtime grants 200k CU per non-budget instruction, capped at 1.4M.
-  const effLimit = limit ?? BigInt(Math.min(MAX_DEFAULT_CU, DEFAULT_CU_PER_IX * otherIxs))
-  const priority = price !== undefined ? (price * effLimit + 999_999n) / 1_000_000n : 0n
-  return LAMPORTS_PER_SIGNATURE * BigInt(msg.header.numRequiredSignatures) + priority
+  const base = LAMPORTS_PER_SIGNATURE * BigInt(msg.header.numRequiredSignatures)
+  if (price === undefined) return base
+  if (limit === undefined) return null
+  const effLimit = limit > MAX_COMPUTE_UNIT_LIMIT ? MAX_COMPUTE_UNIT_LIMIT : limit
+  return base + (price * effLimit + 999_999n) / 1_000_000n
 }
 
 function fromBase64(b64: string): Uint8Array {
@@ -119,6 +119,51 @@ const tokenAmount = (d: Uint8Array) => new DataView(d.buffer, d.byteOffset, d.by
 const tokenIdentityKept = (a: Uint8Array, b: Uint8Array) =>
   sameBytes(a, b, 0, 64) && sameBytes(a, b, 72, TOKEN_LAYOUT_LEN)
 
+/** Token-2022: account-type byte at 165, then TLV entries (type u16 LE, length u16 LE, value) from 166. */
+const TLV_START = TOKEN_LAYOUT_LEN + 1
+const ACCOUNT_TYPE_ACCOUNT = 2
+/** Token / Token-2022 Multisig size; Token-2022 never gives a token account this length. */
+const MULTISIG_LEN = 355
+const EXT_UNINITIALIZED = 0
+const EXT_TRANSFER_FEE_AMOUNT = 2
+const TRANSFER_FEE_AMOUNT_LEN = 8
+
+/**
+ * [from, to) value ranges of the TransferFeeAmount entries in a token account's TLV area, or null
+ * when the TLV is malformed (an entry runs past the end). Parsing stops at an Uninitialized entry,
+ * as Token-2022 does.
+ */
+function transferFeeAmountRanges(d: Uint8Array): Array<[number, number]> | null {
+  const out: Array<[number, number]> = []
+  const view = new DataView(d.buffer, d.byteOffset, d.byteLength)
+  let i = TLV_START
+  while (i < d.length) {
+    if (i + 4 > d.length) return null
+    const type = view.getUint16(i, true)
+    if (type === EXT_UNINITIALIZED) break
+    const end = i + 4 + view.getUint16(i + 2, true)
+    if (end > d.length) return null
+    if (type === EXT_TRANSFER_FEE_AMOUNT && end - i - 4 === TRANSFER_FEE_AMOUNT_LEN) out.push([i + 4, end])
+    i = end
+  }
+  return out
+}
+
+/**
+ * Same data length, and every byte from 165 on (account type and Token-2022 extensions) unchanged
+ * except TransferFeeAmount values, which a transfer into the account raises. The TLV is read from
+ * the pre-state; if it does not parse, every byte must be equal.
+ */
+function extensionsKept(pre: Uint8Array, post: Uint8Array): boolean {
+  if (pre.length !== post.length) return false
+  let from = TOKEN_LAYOUT_LEN
+  for (const [start, end] of transferFeeAmountRanges(pre) ?? []) {
+    if (!sameBytes(pre, post, from, start)) return false
+    from = end
+  }
+  return sameBytes(pre, post, from, pre.length)
+}
+
 /** True when `needle` occurs anywhere in `haystack`. */
 function containsBytes(haystack: Uint8Array, needle: Uint8Array): boolean {
   const last = haystack.length - needle.length
@@ -138,18 +183,21 @@ const sameData = (a: Uint8Array, b: Uint8Array) => a.length === b.length && same
  * writable account of the transaction (including ones reached through lookup tables).
  *
  * Verified:
- * - owner account: same program owner and data length (no assign/allocate), SOL (missing = 0) did
- *   not fall by more than estFee plus two token-account rents; a missing owner stays missing or
- *   becomes an empty System account;
+ * - owner account: same program owner and data length (no assign/allocate); a missing owner stays
+ *   missing or becomes an empty System account; SOL (missing = 0) did not fall by more than estFee
+ *   plus the lamports the accounts that became user token accounts gained (their rent);
  * - sold token account: exists, same program owner, exactly rawAmount left it, and nothing but the
- *   amount changed (mint, owner, delegate, delegatedAmount, state, isNative, close authority);
+ *   amount changed (mint, owner, delegate, delegatedAmount, state, isNative, close authority, data
+ *   length and Token-2022 extensions);
  * - every other writable user-owned SPL token account (Token / Token-2022): exists, same program
- *   owner, only the amount changed and it did not decrease;
+ *   owner, only the amount and TransferFeeAmount values changed, and the amount did not decrease;
  * - every other pre-existing writable account whose data contains the user's pubkey (stake, nonce,
  *   vote, mints, lookup tables, ...): same program owner, identical data, lamports not lower;
- * - newly created user token accounts have no delegate and no close authority.
- * Not verified: the sale proceeds (what the user receives), and writable accounts that neither
- * hold the user's pubkey nor exist before the swap.
+ * - accounts that became user token accounts (created, or not a user token account before: e.g. a
+ *   pre-funded address or a token account handed over) have no delegate and no close authority.
+ * Not verified: the sale proceeds (what the user receives), the extensions of accounts that became
+ * user token accounts, and writable accounts that neither hold the user's pubkey nor end up as user
+ * token accounts.
  * `addrs[0]` is the owner and `addrs[1]` the sold token account.
  */
 function stateSafe(
@@ -170,7 +218,6 @@ function stateSafe(
   } else if (postOwner && (postOwner.owner !== SYSTEM_PROGRAM || postOwner.data.length !== 0)) {
     return false
   }
-  if (lamports(preOwner) - lamports(postOwner) > estFee + RENT_ALLOWANCE) return false
 
   const preTok = pre[1]
   const postTok = post[1]
@@ -179,31 +226,40 @@ function stateSafe(
   if (postTok.owner !== preTok.owner) return false
   if (postTok.data[108] === 0) return false
   if (tokenAmount(preTok.data) - tokenAmount(postTok.data) !== rawAmount) return false
-  if (!tokenIdentityKept(preTok.data, postTok.data)) return false
+  if (!tokenIdentityKept(preTok.data, postTok.data) || !extensionsKept(preTok.data, postTok.data)) return false
 
   const ownerBytes = new PublicKey(owner).toBytes()
-  const isTokenProgram = (o?: string) => o === TOKEN_PROGRAM || o === TOKEN_2022_PROGRAM
-  const tokenOwnedByUser = (a: NonNullable<Acct>) =>
-    isTokenProgram(a.owner) && a.data.length >= TOKEN_LAYOUT_LEN && ownerBytes.every((b, j) => a.data[32 + j] === b)
+  // A token account (not a mint or a multisig, whose signer bytes an attacker can choose so that
+  // bytes 32..64 equal the user's key): 165 bytes, or Token-2022 with the Account type byte.
+  const isTokenAccount = (a: NonNullable<Acct>) =>
+    a.data.length === TOKEN_LAYOUT_LEN
+      ? a.owner === TOKEN_PROGRAM || a.owner === TOKEN_2022_PROGRAM
+      : a.owner === TOKEN_2022_PROGRAM &&
+        a.data.length > TOKEN_LAYOUT_LEN &&
+        a.data.length !== MULTISIG_LEN &&
+        a.data[TOKEN_LAYOUT_LEN] === ACCOUNT_TYPE_ACCOUNT
+  const tokenOwnedByUser = (a: NonNullable<Acct>) => isTokenAccount(a) && ownerBytes.every((b, j) => a.data[32 + j] === b)
+  // Lamports gained by accounts that became user token accounts: the rent the owner may fund.
+  let newAccountLamports = 0n
   for (let i = 2; i < addrs.length; i++) {
     const p = pre[i]
     const q = post[i]
-    if (!p) {
-      // Created by the swap: a user token account must come without delegate / close authority.
-      if (q && tokenOwnedByUser(q)) {
-        if (q.data.slice(72, 76).some((b) => b !== 0) || q.data.slice(129, 133).some((b) => b !== 0)) return false
-      }
-      continue
+    if (q && tokenOwnedByUser(q) && !(p && tokenOwnedByUser(p))) {
+      // Became a user token account in this transaction: no delegate / close authority may come with it.
+      if (q.data.slice(72, 76).some((b) => b !== 0) || q.data.slice(129, 133).some((b) => b !== 0)) return false
+      newAccountLamports += BigInt(q.lamports) - lamports(p)
     }
+    if (!p) continue
     if (tokenOwnedByUser(p)) {
       if (!q || q.owner !== p.owner || q.data.length < TOKEN_LAYOUT_LEN || q.data[108] === 0) return false
-      if (!tokenIdentityKept(p.data, q.data)) return false
+      if (!tokenIdentityKept(p.data, q.data) || !extensionsKept(p.data, q.data)) return false
       if (tokenAmount(q.data) < tokenAmount(p.data)) return false
     } else if (containsBytes(p.data, ownerBytes)) {
       if (!q || q.owner !== p.owner || !sameData(p.data, q.data) || q.lamports < p.lamports) return false
     }
   }
-  return true
+  // The simulated post-state already has the fee deducted, and estFee is the exact runtime fee.
+  return lamports(preOwner) - lamports(postOwner) <= estFee + newAccountLamports
 }
 
 /**
@@ -275,8 +331,10 @@ async function quoteOne(
   if (!parsed) return { req, error: 'order_invalid' }
   const { tx, ownerIdx } = parsed
 
+  const fee = estimateFee(tx)
+  if (fee === null) return { req, error: 'order_unsafe' }
   // `gasless` is the order's own claim: honour it only when the owner is not the fee payer.
-  const estFeeLamports = order.gasless && ownerIdx !== 0 ? 0n : estimateFee(tx)
+  const estFeeLamports = order.gasless && ownerIdx !== 0 ? 0n : fee
   if (estFeeLamports > MAX_SELL_FEE_LAMPORTS) return { req, error: 'order_unsafe' }
 
   let addrs: string[]
