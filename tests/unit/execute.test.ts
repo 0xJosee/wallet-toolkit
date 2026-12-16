@@ -78,6 +78,8 @@ function fakeConn(o: {
   status?: (sig: string, n: number) => SignatureStatus | null
   height?: (n: number) => number
   blockhashError?: boolean
+  /** Error returned by a re-simulation (null = ok). */
+  simErr?: unknown
 }) {
   const statusCalls = new Map<string, number>()
   let heightCalls = 0
@@ -103,8 +105,49 @@ function fakeConn(o: {
     if (o.blockhashError) throw new Error('fetch failed')
     return { blockhash: FRESH_BLOCKHASH, lastValidBlockHeight: 2_000 }
   })
-  const conn = { sendRawTransaction, getSignatureStatuses, getBlockHeight, getLatestBlockhash } as unknown as Connection
-  return { conn, sent, sendRawTransaction, getSignatureStatuses, getBlockHeight, getLatestBlockhash }
+  type Sim = { context: { slot: number }; value: { err: unknown; logs: string[] } }
+  const simulateTransaction = vi.fn<(tx: VersionedTransaction, cfg: unknown) => Promise<Sim>>(async () => ({
+    context: { slot: 1 },
+    value: { err: o.simErr ?? null, logs: [] },
+  }))
+  const conn = {
+    sendRawTransaction,
+    getSignatureStatuses,
+    getBlockHeight,
+    getLatestBlockhash,
+    simulateTransaction,
+  } as unknown as Connection
+  return {
+    conn,
+    sent,
+    sendRawTransaction,
+    getSignatureStatuses,
+    getBlockHeight,
+    getLatestBlockhash,
+    simulateTransaction,
+  }
+}
+
+function never<T>(): Promise<T> {
+  return new Promise<T>(() => {})
+}
+
+/** Signs like a wallet that appends an extra (non-signer) instruction before signing. */
+function appendingSigner(kp: Keypair): SolSigner {
+  return {
+    address: kp.publicKey.toBase58(),
+    kind: 'wallet',
+    signAll: async (txs) =>
+      txs.map((tx) => {
+        const decompiled = TransactionMessage.decompile(tx.message)
+        decompiled.instructions.push(
+          new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.from([9, 9]) }),
+        )
+        const out = new VersionedTransaction(decompiled.compileToV0Message())
+        out.sign([kp])
+        return out
+      }),
+  }
 }
 
 const confirmed = (status: 'confirmed' | 'finalized' | 'processed' = 'confirmed', err: unknown = null) =>
@@ -281,7 +324,7 @@ describe('executePlans — rpc', () => {
   it('sends with skipPreflight, emits signing → sent → confirmed, rebroadcasts until confirmed', async () => {
     const owner = Keypair.generate()
     const plan = makePlan({ owner })
-    const { conn, sendRawTransaction, getLatestBlockhash, sent } = fakeConn({
+    const { conn, sendRawTransaction, getLatestBlockhash, simulateTransaction, sent } = fakeConn({
       status: (_s, n) => (n < 2 ? null : confirmed()),
     })
     const { updates, onUpdate } = collect()
@@ -301,6 +344,7 @@ describe('executePlans — rpc', () => {
     expect(getLatestBlockhash).toHaveBeenCalledWith('confirmed')
     expect(sent[0].message.recentBlockhash).toBe(FRESH_BLOCKHASH)
     expect(plan.tx.message.recentBlockhash).toBe(PLAN_BLOCKHASH) // plan itself untouched
+    expect(simulateTransaction).not.toHaveBeenCalled() // unchanged by the signer: no re-simulation
   })
 
   it('fails with expired once the block height passes lastValidBlockHeight', async () => {
@@ -469,6 +513,258 @@ describe('executePlans — jupiter', () => {
     const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, fast)
     expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'outcome_unknown' })
     expect(getSignatureStatuses).not.toHaveBeenCalled()
+  })
+})
+
+describe('executePlans — verifying what was signed', () => {
+  it('re-simulates a transaction the wallet changed and sends it when the simulation passes', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const { conn, simulateTransaction, sent } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, appendingSigner(owner)]]), noJup(), () => {}, fast)
+    expect(r.status).toBe('confirmed')
+    expect(simulateTransaction).toHaveBeenCalledTimes(1)
+    const [simTx, cfg] = simulateTransaction.mock.calls[0]
+    expect(cfg).toEqual({ sigVerify: true, replaceRecentBlockhash: false, commitment: 'confirmed' })
+    expect(TransactionMessage.decompile(simTx.message).instructions).toHaveLength(2)
+    expect(TransactionMessage.decompile(sent[0].message).instructions).toHaveLength(2) // the wallet's version went out
+  })
+
+  it('fails with modified_by_wallet and sends nothing when the changed transaction fails simulation', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const { conn, sendRawTransaction } = fakeConn({ simErr: { InstructionError: [1, 'InvalidAccountData'] } })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, appendingSigner(owner)]]), noJup(), () => {}, fast)
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'modified_by_wallet' })
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
+
+  it('fails with bad_signature when the fee payer’s signer changes the message after the owner signed', async () => {
+    const owner = Keypair.generate()
+    const sponsor = Keypair.generate()
+    const plan = makePlan({ owner, feePayer: sponsor })
+    const mutatingSponsor: SolSigner = {
+      address: sponsor.publicKey.toBase58(),
+      kind: 'keypair',
+      signAll: async (txs) =>
+        txs.map((tx) => {
+          const decompiled = TransactionMessage.decompile(tx.message)
+          decompiled.instructions.push(
+            new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.from([7]) }),
+          )
+          const out = new VersionedTransaction(decompiled.compileToV0Message(), tx.signatures) // keeps owner's sig
+          out.sign([sponsor])
+          return out
+        }),
+    }
+    const { conn, sendRawTransaction, simulateTransaction } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(
+      conn,
+      [plan],
+      new Map([
+        [plan.owner, keypairSigner(owner)],
+        [plan.feePayer, mutatingSponsor],
+      ]),
+      noJup(),
+      () => {},
+      fast,
+    )
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'bad_signature' })
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+    expect(simulateTransaction).not.toHaveBeenCalled()
+  })
+
+  it('fails with bad_signature when a signer returns a garbage signature', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const garbage: SolSigner = {
+      address: owner.publicKey.toBase58(),
+      kind: 'wallet',
+      signAll: async (txs) =>
+        txs.map((tx) => {
+          tx.signatures[0] = Uint8Array.from({ length: 64 }, (_, k) => (k * 7 + 3) % 256)
+          return tx
+        }),
+    }
+    const { conn, sendRawTransaction } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, garbage]]), noJup(), () => {}, fast)
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'bad_signature' })
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
+
+  it('fails with no_signer when an rpc transaction is paid by someone other than plan.feePayer', async () => {
+    const owner = Keypair.generate()
+    const sponsor = Keypair.generate()
+    // Fully signable by both, but slot 0 (the payer) is the owner, not plan.feePayer.
+    const tx = new VersionedTransaction(
+      new TransactionMessage({
+        payerKey: owner.publicKey,
+        recentBlockhash: PLAN_BLOCKHASH,
+        instructions: [
+          new TransactionInstruction({
+            programId: PROGRAM,
+            keys: [{ pubkey: sponsor.publicKey, isSigner: true, isWritable: false }],
+            data: Buffer.from([1]),
+          }),
+        ],
+      }).compileToV0Message(),
+    )
+    const plan = { ...makePlan({ owner, feePayer: sponsor }), tx }
+    const { conn, sendRawTransaction } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(
+      conn,
+      [plan],
+      new Map([
+        [plan.owner, keypairSigner(owner)],
+        [plan.feePayer, keypairSigner(sponsor)],
+      ]),
+      noJup(),
+      () => {},
+      fast,
+    )
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'no_signer' })
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
+})
+
+describe('executePlans — one prompt at a time per signer', () => {
+  it('never overlaps signAll calls on a shared sponsor (also an owner itself)', async () => {
+    const sponsor = Keypair.generate()
+    const owners = Array.from({ length: 4 }, () => Keypair.generate())
+    const plans = [
+      ...owners.map((owner) => makePlan({ owner, feePayer: sponsor })),
+      makePlan({ owner: sponsor }),
+    ]
+    const inner = keypairSigner(sponsor)
+    let inFlight = false
+    let calls = 0
+    const strictSponsor: SolSigner = {
+      ...inner,
+      kind: 'wallet',
+      signAll: async (txs) => {
+        if (inFlight) throw new Error('overlapping request')
+        inFlight = true
+        calls++
+        await new Promise((r) => setTimeout(r, 5))
+        inFlight = false
+        return inner.signAll(txs)
+      },
+    }
+    const signers = new Map<string, SolSigner>([
+      ...owners.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)] as [string, SolSigner]),
+      [sponsor.publicKey.toBase58(), strictSponsor],
+    ])
+    const { conn } = fakeConn({ status: () => confirmed() })
+    const res = await executePlans(conn, plans, signers, noJup(), () => {}, fast)
+    expect(res.map((r) => r.status)).toEqual(plans.map(() => 'confirmed'))
+    expect(calls).toBe(5)
+  })
+})
+
+describe('executePlans — time bounds', () => {
+  it('fails with rejected when a signer never answers, and still resolves', async () => {
+    const owner = Keypair.generate()
+    const plans = [makePlan({ owner }), makePlan({ owner })]
+    const hung: SolSigner = { address: owner.publicKey.toBase58(), kind: 'wallet', signAll: () => never() }
+    const { conn, sendRawTransaction } = fakeConn({ status: () => confirmed() })
+    const res = await executePlans(conn, plans, new Map([[plans[0].owner, hung]]), noJup(), () => {}, {
+      ...fast,
+      signTimeoutMs: 20,
+    })
+    expect(res.map((r) => [r.status, r.error])).toEqual([
+      ['failed', 'rejected'],
+      ['failed', 'rejected'],
+    ])
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
+
+  it('discards a signature that arrives after the timeout', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const inner = keypairSigner(owner)
+    const late: SolSigner = {
+      ...inner,
+      signAll: async (txs) => {
+        await new Promise((r) => setTimeout(r, 60))
+        return inner.signAll(txs)
+      },
+    }
+    const { conn, sendRawTransaction } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, late]]), noJup(), () => {}, {
+      ...fast,
+      signTimeoutMs: 20,
+    })
+    expect(r.error).toBe('rejected')
+    await new Promise((res) => setTimeout(res, 80))
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+    expect(plan.tx.signatures[0].every((b) => b === 0)).toBe(true)
+  })
+
+  it('does not prompt a sponsor again after it timed out', async () => {
+    const sponsor = Keypair.generate()
+    const owners = [Keypair.generate(), Keypair.generate()]
+    const plans = owners.map((owner) => makePlan({ owner, feePayer: sponsor }))
+    const hungSponsor = { address: sponsor.publicKey.toBase58(), kind: 'wallet' as const, signAll: vi.fn(() => never<VersionedTransaction[]>()) }
+    const signers = new Map<string, SolSigner>([
+      ...owners.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)] as [string, SolSigner]),
+      [sponsor.publicKey.toBase58(), hungSponsor],
+    ])
+    const { conn } = fakeConn({ status: () => confirmed() })
+    const res = await executePlans(conn, plans, signers, noJup(), () => {}, { ...fast, signTimeoutMs: 20 })
+    expect(res.map((r) => r.error)).toEqual(['rejected', 'rejected'])
+    expect(hungSponsor.signAll).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats a jup.execute that never answers as ambiguous: confirmed if seen on chain', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner, via: 'jupiter' })
+    const jup = fakeJup(() => never())
+    const { conn } = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+      ...fast,
+      executeTimeoutMs: 20,
+    })
+    expect(r.status).toBe('confirmed')
+    expect(jup.execute).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats a jup.execute that never answers as ambiguous: outcome_unknown if never seen', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner, via: 'jupiter' })
+    const jup = fakeJup(() => never())
+    const { conn, sendRawTransaction } = fakeConn({ status: () => null })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+      ...fast,
+      executeTimeoutMs: 20,
+    })
+    expect(r.error).toBe('outcome_unknown')
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
+
+  it('treats a hung RPC call while landing as transient', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const f = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
+    f.sendRawTransaction.mockImplementationOnce(() => never())
+    f.getSignatureStatuses.mockImplementationOnce(() => never())
+    f.getBlockHeight.mockImplementationOnce(() => never())
+    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, {
+      ...fast,
+      rpcTimeoutMs: 20,
+    })
+    expect(r.status).toBe('confirmed')
+  })
+
+  it('fails with network when the fresh blockhash request hangs', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const f = fakeConn({})
+    f.getLatestBlockhash.mockImplementationOnce(() => never())
+    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, {
+      ...fast,
+      rpcTimeoutMs: 20,
+    })
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'network' })
   })
 })
 

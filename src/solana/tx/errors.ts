@@ -9,6 +9,10 @@ export const TX_ERROR = {
   outcomeUnknown: 'outcome_unknown',
   network: 'network',
   tooLarge: 'tx_too_large',
+  /** The wallet changed the message and the changed version failed re-simulation. Not sent. */
+  modifiedByWallet: 'modified_by_wallet',
+  /** A signature we expected does not verify over the final message. Not sent. */
+  badSignature: 'bad_signature',
 } as const
 
 type TxErrKey = Extract<keyof typeof en, `tx.err.${string}`>
@@ -20,6 +24,8 @@ const CODE_TEXT: ReadonlyMap<string, TxErrKey> = new Map<string, TxErrKey>([
   [TX_ERROR.outcomeUnknown, 'tx.err.outcomeUnknown'],
   [TX_ERROR.network, 'tx.err.network'],
   [TX_ERROR.tooLarge, 'tx.err.tooLarge'],
+  [TX_ERROR.modifiedByWallet, 'tx.err.modifiedByWallet'],
+  [TX_ERROR.badSignature, 'tx.err.badSignature'],
 ])
 
 const OWN_TEXTS: ReadonlySet<string> = new Set(

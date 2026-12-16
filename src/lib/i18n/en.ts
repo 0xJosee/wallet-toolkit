@@ -21,5 +21,8 @@ export const en = {
   'tx.err.outcomeUnknown':
     'The result is unknown: the transaction may have landed. Check the explorer and rescan before trying again.',
   'tx.err.network': 'Could not reach the Solana network. Try again.',
+  'tx.err.modifiedByWallet':
+    'The wallet changed this transaction and the changed version would fail, so it was not sent.',
+  'tx.err.badSignature': 'A signature on this transaction is not valid, so it was not sent. Try again.',
   'tx.err.generic': 'This transaction failed. Rescan the wallet and try again.',
 } as const

@@ -51,7 +51,16 @@ describe('humanizeSimError', () => {
   })
 
   it('maps pipeline error codes and is idempotent on its own output', () => {
-    for (const code of ['no_signer', 'rejected', 'expired', 'outcome_unknown', 'network', 'tx_too_large']) {
+    for (const code of [
+      'no_signer',
+      'rejected',
+      'expired',
+      'outcome_unknown',
+      'network',
+      'tx_too_large',
+      'modified_by_wallet',
+      'bad_signature',
+    ]) {
       const text = humanizeSimError(code, [])
       expect(text).not.toBe(en['tx.err.generic'])
       expect(txErrTexts.has(text)).toBe(true)

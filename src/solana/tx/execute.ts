@@ -1,3 +1,4 @@
+import { ed25519 } from '@noble/curves/ed25519'
 import {
   VersionedMessage,
   VersionedTransaction,
@@ -19,6 +20,12 @@ export interface ExecuteOptions {
   sleep?: (ms: number) => Promise<void>
   /** How long to look for a Jupiter tx on chain after an ambiguous execute error. Default 30 000. */
   jupiterUnknownWindowMs?: number
+  /** Per signAll call. On timeout the plans fail 'rejected'; a late signature is discarded. Default 300 000. */
+  signTimeoutMs?: number
+  /** Per jup.execute call. A timeout is treated as an ambiguous outcome. Default 30 000. */
+  executeTimeoutMs?: number
+  /** Per RPC call while landing. A timeout counts as a transient failure. Default 15 000. */
+  rpcTimeoutMs?: number
 }
 
 /** Hard stop for the RPC confirmation loop (~5 min at 2 s) if the node never gives an answer. */
@@ -30,8 +37,37 @@ interface Ctx {
   pollMs: number
   sleep: (ms: number) => Promise<void>
   unknownWindowMs: number
+  executeTimeoutMs: number
+  rpcTimeoutMs: number
+  /** signAll through the per-signer lock, with the sign timeout and a count check. */
+  sign: (signer: SolSigner, txs: VersionedTransaction[]) => Promise<VersionedTransaction[]>
   update: (i: number, r: { status: TxStatus; signature?: string; error?: string }) => void
   isFinal: (i: number) => boolean
+}
+
+class TimeoutError extends Error {}
+
+/** Rejects with TimeoutError after `ms`; whatever `run` produces later is ignored. */
+function withTimeout<T>(run: () => Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new TimeoutError('timeout')), ms)
+    let p: Promise<T>
+    try {
+      p = Promise.resolve(run())
+    } catch (e) {
+      p = Promise.reject(e)
+    }
+    p.then(
+      (v) => {
+        clearTimeout(timer)
+        resolve(v)
+      },
+      (e) => {
+        clearTimeout(timer)
+        reject(e)
+      },
+    )
+  })
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -42,12 +78,70 @@ function toBase64(bytes: Uint8Array): string {
 
 const isNonZero = (sig: Uint8Array | undefined) => !!sig && sig.length === 64 && sig.some((b) => b !== 0)
 
-function hasSignature(tx: VersionedTransaction, address: string): boolean {
-  const { header, staticAccountKeys } = tx.message
-  const idx = staticAccountKeys
-    .slice(0, header.numRequiredSignatures)
-    .findIndex((k) => k.toBase58() === address)
-  return idx >= 0 && isNonZero(tx.signatures[idx])
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false
+  return true
+}
+
+function verifies(sig: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean {
+  try {
+    return ed25519.verify(sig, message, publicKey, { zip215: false })
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Checks the transaction a signer handed back before it may go out:
+ * - an RPC plan must still be paid by plan.feePayer, and the owner must still be a signer;
+ * - every slot we are responsible for must hold a signature that verifies over the final message
+ *   (RPC: all required signers; Jupiter: owner and fee payer only, never Jupiter's own slot).
+ *   An empty slot is 'no_signer', a non-verifying one 'bad_signature';
+ * - 'modified' when the message differs from what we prepared (it must be re-simulated).
+ */
+function checkSigned(
+  plan: PlannedTx,
+  prepared: Uint8Array,
+  tx: VersionedTransaction,
+): 'ok' | 'modified' | typeof TX_ERROR.noSigner | typeof TX_ERROR.badSignature {
+  try {
+    const msg = tx.message
+    const bytes = msg.serialize()
+    const n = msg.header.numRequiredSignatures
+    const signerKeys = msg.staticAccountKeys.slice(0, n).map((k) => k.toBase58())
+    if (tx.signatures.length !== n) return TX_ERROR.badSignature
+    if (plan.via === 'rpc' && signerKeys[0] !== plan.feePayer) return TX_ERROR.noSigner
+    const ours = [...new Set([plan.owner, plan.feePayer])].map((a) => signerKeys.indexOf(a))
+    if (ours.some((idx) => idx < 0)) return TX_ERROR.noSigner
+    const expected = plan.via === 'rpc' ? signerKeys.map((_, idx) => idx) : ours
+    for (const idx of expected) {
+      const sig = tx.signatures[idx]
+      if (!isNonZero(sig)) return TX_ERROR.noSigner
+      if (!verifies(sig, bytes, msg.staticAccountKeys[idx].toBytes())) return TX_ERROR.badSignature
+    }
+    return sameBytes(bytes, prepared) ? 'ok' : 'modified'
+  } catch {
+    return TX_ERROR.badSignature // not a transaction we can read
+  }
+}
+
+/** The wallet changed the message: only send it if the exact signed bytes simulate cleanly. */
+async function resimulates(ctx: Ctx, tx: VersionedTransaction): Promise<boolean> {
+  try {
+    const { value } = await withTimeout(
+      () =>
+        ctx.conn.simulateTransaction(tx, {
+          sigVerify: true,
+          replaceRecentBlockhash: false,
+          commitment: 'confirmed',
+        }),
+      ctx.rpcTimeoutMs,
+    )
+    return !value.err
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -62,19 +156,18 @@ function prepare(tx: VersionedTransaction, blockhash: string | null): VersionedT
   return new VersionedTransaction(msg)
 }
 
-async function signAllChecked(
-  signer: SolSigner,
-  txs: VersionedTransaction[],
-): Promise<VersionedTransaction[]> {
-  const out = await signer.signAll(txs)
-  if (!Array.isArray(out) || out.length !== txs.length) throw new Error('signer returned a wrong count')
-  return out
+async function statusOf(ctx: Ctx, signature: string): Promise<SignatureStatus | null> {
+  try {
+    const { value } = await withTimeout(() => ctx.conn.getSignatureStatuses([signature]), ctx.rpcTimeoutMs)
+    return value[0] ?? null
+  } catch {
+    return null
+  }
 }
 
-async function statusOf(conn: Connection, signature: string): Promise<SignatureStatus | null> {
+async function blockHeight(ctx: Ctx): Promise<number | null> {
   try {
-    const { value } = await conn.getSignatureStatuses([signature])
-    return value[0] ?? null
+    return await withTimeout(() => ctx.conn.getBlockHeight('confirmed'), ctx.rpcTimeoutMs)
   } catch {
     return null
   }
@@ -100,7 +193,10 @@ async function sendViaRpc(ctx: Ctx, i: number, tx: VersionedTransaction, lastVal
   let announced = false
   const broadcast = async () => {
     try {
-      await ctx.conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 })
+      await withTimeout(
+        () => ctx.conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }),
+        ctx.rpcTimeoutMs,
+      )
       if (!announced) {
         announced = true
         ctx.update(i, { status: 'sent', signature })
@@ -113,18 +209,12 @@ async function sendViaRpc(ctx: Ctx, i: number, tx: VersionedTransaction, lastVal
   await broadcast()
   for (let n = 0; n < MAX_RPC_POLLS; n++) {
     await ctx.sleep(ctx.pollMs)
-    const st = await statusOf(ctx.conn, signature)
+    const st = await statusOf(ctx, signature)
     if (isSettled(st)) return settle(ctx, i, st, signature)
-
-    let height: number | null = null
-    try {
-      height = await ctx.conn.getBlockHeight('confirmed')
-    } catch {
-      height = null
-    }
+    const height = await blockHeight(ctx)
     if (height !== null && height > lastValidBlockHeight) {
       // It can no longer land; one last look in case it landed right before expiry.
-      const last = await statusOf(ctx.conn, signature)
+      const last = await statusOf(ctx, signature)
       if (isSettled(last)) return settle(ctx, i, last, signature)
       return ctx.update(i, { status: 'failed', signature, error: TX_ERROR.expired })
     }
@@ -142,7 +232,7 @@ async function watchUnknown(ctx: Ctx, i: number, signature: string | undefined) 
   const polls = Math.max(1, Math.ceil(ctx.unknownWindowMs / Math.max(1, ctx.pollMs)))
   for (let n = 0; n < polls; n++) {
     await ctx.sleep(ctx.pollMs)
-    const st = await statusOf(ctx.conn, signature)
+    const st = await statusOf(ctx, signature)
     if (isSettled(st)) return settle(ctx, i, st, signature)
   }
   ctx.update(i, { status: 'failed', signature, error: TX_ERROR.outcomeUnknown })
@@ -154,9 +244,12 @@ async function sendViaJupiter(ctx: Ctx, i: number, plan: PlannedTx, tx: Versione
   ctx.update(i, { status: 'sent', signature })
   let r: Awaited<ReturnType<JupiterClient['execute']>>
   try {
-    r = await ctx.jup.execute(toBase64(tx.serialize()), plan.jupiterRequestId as string)
+    r = await withTimeout(
+      () => ctx.jup.execute(toBase64(tx.serialize()), plan.jupiterRequestId as string),
+      ctx.executeTimeoutMs,
+    )
   } catch {
-    return watchUnknown(ctx, i, signature)
+    return watchUnknown(ctx, i, signature) // network error, 5xx or timeout: it may have landed
   }
   if (r?.status === 'Success') {
     ctx.update(i, { status: 'confirmed', signature: r.signature ?? signature })
@@ -215,7 +308,7 @@ async function runOwner(
     let fresh: { blockhash: string; lastValidBlockHeight: number } | null = null
     if (ready.some((i) => plans[i].via === 'rpc')) {
       try {
-        fresh = await ctx.conn.getLatestBlockhash('confirmed')
+        fresh = await withTimeout(() => ctx.conn.getLatestBlockhash('confirmed'), ctx.rpcTimeoutMs)
       } catch {
         ready = ready.filter((i) => {
           if (plans[i].via !== 'rpc') return true
@@ -229,11 +322,12 @@ async function runOwner(
     const unsigned = ready.map((i) =>
       prepare(plans[i].tx, plans[i].via === 'rpc' ? (fresh as { blockhash: string }).blockhash : null),
     )
+    const preparedBytes = unsigned.map((tx) => tx.message.serialize())
     for (const i of ready) ctx.update(i, { status: 'signing' })
 
     let signed: VersionedTransaction[]
     try {
-      signed = await signAllChecked(ownerSigner, unsigned)
+      signed = await ctx.sign(ownerSigner, unsigned)
     } catch {
       for (const i of ready) ctx.update(i, { status: 'failed', error: TX_ERROR.rejected })
       return
@@ -247,7 +341,7 @@ async function runOwner(
     const dropped = new Set<number>()
     for (const [payer, ks] of byPayer) {
       try {
-        const out = await signAllChecked(signerFor(payer) as SolSigner, ks.map((k) => signed[k]))
+        const out = await ctx.sign(signerFor(payer) as SolSigner, ks.map((k) => signed[k]))
         ks.forEach((k, j) => {
           signed[k] = out[j]
         })
@@ -263,15 +357,19 @@ async function runOwner(
       if (dropped.has(k)) return
       const p = plans[i]
       const tx = signed[k]
-      if (!hasSignature(tx, owner) || !hasSignature(tx, p.feePayer)) {
-        ctx.update(i, { status: 'failed', error: TX_ERROR.noSigner })
+      const check = checkSigned(p, preparedBytes[k], tx)
+      if (check !== 'ok' && check !== 'modified') {
+        ctx.update(i, { status: 'failed', error: check })
         return
       }
-      launch(i, () =>
-        p.via === 'jupiter'
+      launch(i, async () => {
+        if (check === 'modified' && !(await resimulates(ctx, tx))) {
+          return ctx.update(i, { status: 'failed', error: TX_ERROR.modifiedByWallet })
+        }
+        return p.via === 'jupiter'
           ? sendViaJupiter(ctx, i, p, tx)
-          : sendViaRpc(ctx, i, tx, (fresh as { lastValidBlockHeight: number }).lastValidBlockHeight),
-      )
+          : sendViaRpc(ctx, i, tx, (fresh as { lastValidBlockHeight: number }).lastValidBlockHeight)
+      })
     })
   } catch {
     // Unexpected failure while preparing or signing: these plans were never sent.
@@ -283,9 +381,43 @@ async function runOwner(
 }
 
 /**
+ * signAll calls go through one queue per signer object, so a wallet shared by several owners (a
+ * sponsor, or an owner that also sponsors) never gets overlapping prompts. A signer that timed out
+ * is not prompted again in this run: its unanswered prompt may still be open.
+ */
+function makeSign(timeoutMs: number): Ctx['sign'] {
+  const queues = new Map<SolSigner, Promise<void>>()
+  const timedOut = new Set<SolSigner>()
+  return async (signer, txs) => {
+    const previous = queues.get(signer) ?? Promise.resolve()
+    let release!: () => void
+    const mine = new Promise<void>((r) => {
+      release = r
+    })
+    queues.set(
+      signer,
+      previous.then(() => mine),
+    )
+    await previous
+    try {
+      if (timedOut.has(signer)) throw new Error('signer timed out earlier in this run')
+      const out = await withTimeout(() => signer.signAll(txs), timeoutMs).catch((e: unknown) => {
+        if (e instanceof TimeoutError) timedOut.add(signer)
+        throw e
+      })
+      if (!Array.isArray(out) || out.length !== txs.length) throw new Error('signer returned a wrong count')
+      return out
+    } finally {
+      release()
+    }
+  }
+}
+
+/**
  * Signs and lands the plans. Plans whose simulation failed are never signed. Owners are processed
  * up to BATCH_CONCURRENCY at a time; each owner signs all its plans in one signAll call, then each
- * distinct fee payer signs its share. Returns one result per plan, in input order.
+ * distinct fee payer signs its share. Signed bytes are verified before anything is sent. Returns
+ * one result per plan, in input order.
  */
 export async function executePlans(
   conn: Connection,
@@ -314,6 +446,9 @@ export async function executePlans(
     pollMs: opts.pollMs ?? 2000,
     sleep: opts.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
     unknownWindowMs: opts.jupiterUnknownWindowMs ?? 30_000,
+    executeTimeoutMs: opts.executeTimeoutMs ?? 30_000,
+    rpcTimeoutMs: opts.rpcTimeoutMs ?? 15_000,
+    sign: makeSign(opts.signTimeoutMs ?? 300_000),
     update,
     isFinal,
   }
