@@ -1,5 +1,5 @@
-import { Keypair, PACKET_DATA_SIZE } from '@solana/web3.js'
-import { findMetadataPda } from '@metaplex-foundation/mpl-token-metadata'
+import { Keypair, PACKET_DATA_SIZE, SYSVAR_INSTRUCTIONS_PUBKEY } from '@solana/web3.js'
+import { findMasterEditionPda, findMetadataPda, findTokenRecordPda } from '@metaplex-foundation/mpl-token-metadata'
 import { createUmi } from '@metaplex-foundation/umi-bundle-defaults'
 import { publicKey } from '@metaplex-foundation/umi'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -30,6 +30,11 @@ function metadataPda(mint: string): string {
   return String(findMetadataPda(createUmi('https://api.mainnet-beta.solana.com'), { mint: publicKey(mint) })[0])
 }
 
+const umiForPda = () => createUmi('https://api.mainnet-beta.solana.com')
+const editionPda = (mint: string) => String(findMasterEditionPda(umiForPda(), { mint: publicKey(mint) })[0])
+const tokenRecordPda = (mint: string, token: string) =>
+  String(findTokenRecordPda(umiForPda(), { mint: publicKey(mint), token: publicKey(token) })[0])
+
 beforeEach(() => {
   vi.stubGlobal('fetch', () => {
     throw new Error('network call attempted')
@@ -46,7 +51,9 @@ describe('burnNftAction', () => {
     const keys = a.instructions[0].keys.map((x) => x.pubkey.toBase58())
     expect(keys).toContain(metadataPda(collection))
     expect(keys).toContain(row.tokenAccount)
-    expect(keys.length).toBeGreaterThan(12) // token record + auth rules accounts for pNFT
+    expect(keys).toContain(tokenRecordPda(row.id, row.tokenAccount!))
+    expect(keys).toContain(editionPda(row.id))
+    expect(keys).toContain(SYSVAR_INSTRUCTIONS_PUBKEY.toBase58())
     expect(a.instructions[0].keys.find((x) => x.pubkey.toBase58() === owner)?.isSigner).toBe(true)
     expect(a.kind).toBe('burn-nft')
     expect(a.id).toBe(`burn-nft:${owner}:${row.id}`)
@@ -55,6 +62,13 @@ describe('burnNftAction', () => {
     expect(a.reclaimLamports).toBe(10_000_000n)
     expect(a.reclaimIsEstimate).toBe(true)
     expect(a.burn).toEqual({ mint: row.id, uiAmount: '1', usdValue: null, requiresTypedConfirm: true })
+  })
+
+  it('plain nft burn has master edition but no token record', () => {
+    const row = nftRow({ standard: 'nft' })
+    const keys = burnNftAction(row).instructions[0].keys.map((x) => x.pubkey.toBase58())
+    expect(keys).toContain(editionPda(row.id))
+    expect(keys).not.toContain(tokenRecordPda(row.id, row.tokenAccount!))
   })
 
   it('omits collection metadata when verification is not true', () => {
