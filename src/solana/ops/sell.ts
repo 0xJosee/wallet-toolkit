@@ -44,6 +44,8 @@ const SELL_ERR = {
   order_unavailable: en['sell.err.order_unavailable'],
   order_invalid: en['sell.err.order_invalid'],
   order_unsafe: en['sell.err.order_unsafe'],
+  /** A stale order was re-quoted right before signing at a materially worse price. Not sent. */
+  price_moved: en['sell.err.price_moved'],
 } as const
 
 /** English text for a sell error code; unknown codes get the generic transaction error. */

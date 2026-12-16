@@ -68,10 +68,17 @@ const splAccounts = (owner: string) => [
   tokenAccount(owner, 'valuable', '2000000', 6),
 ]
 
+/** Image URL of the fixture NFT. `.invalid` never resolves, and mockApis answers it with a 1×1 PNG. */
+export const NFT_IMAGE = 'https://nft-images.e2e.invalid/free-mint-1.png'
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+)
+
 const NFT_ASSET = {
   id: MINT.nft,
   interface: 'V1_NFT',
-  content: { metadata: { name: 'Free Mint #1' }, links: {} },
+  content: { metadata: { name: 'Free Mint #1' }, links: { image: NFT_IMAGE } },
   grouping: [],
   compression: { compressed: false },
   supply: { edition_number: null },
@@ -147,6 +154,8 @@ export async function mockApis(page: Page, opts: MockOptions = {}): Promise<void
   await page.route('**/api/sol/rpc', rpc)
   const custom = opts.rpcUrl
   if (custom) await page.route((url) => url.href.startsWith(custom), rpc)
+
+  await page.route(NFT_IMAGE, (route) => route.fulfill({ contentType: 'image/png', body: PNG_1X1 }))
 
   await page.route('**/api/jup/**', async (route) => {
     if (opts.jupiterDown) return route.fulfill({ status: 502, json: { error: 'upstream_unreachable' } })

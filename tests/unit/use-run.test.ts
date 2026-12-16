@@ -470,6 +470,97 @@ describe('useRun execution', () => {
   })
 })
 
+describe('useRun price guard on re-quoted sells', () => {
+  const quotedAt = (plan: PlannedTx, outAmount: string): PlannedTx => ({ ...plan, sell: { ...plan.sell!, outAmount } })
+  const requote = (outAmount: string) => (p: PlannedTx): PlannedTx => ({ ...quotedAt(p, outAmount), id: `fresh-${p.id}` })
+
+  async function runWithRequotes(previewed: PlannedTx[], fresh: string[]) {
+    quoteMock.mockResolvedValue(previewed)
+    refreshMock.mockImplementation(async (_j, _c, plans) => plans.map((p, i) => requote(fresh[i])(p)))
+    const hook = setup()
+    await act(() => hook.result.current.planSells(previewed.map(() => sellReq()), WSOL_MINT))
+    await act(() => hook.result.current.run())
+    return hook
+  }
+
+  it('sends a re-quoted sell whose output is at most 1 % below the previewed one', async () => {
+    const previewed = [quotedAt(sellPlan(sellReq()), '100000'), quotedAt(sellPlan(sellReq()), '100000')]
+    const { result } = await runWithRequotes(previewed, ['99500', '99000'])
+
+    expect(executeMock).toHaveBeenCalledTimes(1)
+    expect(executeMock.mock.calls[0][1].map((p) => p.id)).toEqual(previewed.map((p) => `fresh-${p.id}`))
+    expect(result.current.results.map((r) => r.status)).toEqual(['confirmed', 'confirmed'])
+  })
+
+  it('never sends a re-quoted sell more than 1 % worse; it fails with price_moved and can be reviewed again', async () => {
+    const worse = quotedAt(sellPlan(sellReq()), '100000')
+    const better = quotedAt(sellPlan(sellReq()), '100000')
+    const garbled = quotedAt(sellPlan(sellReq()), '100000')
+    const { result } = await runWithRequotes([worse, better, garbled], ['98000', '101000', 'not-a-number'])
+
+    expect(executeMock).toHaveBeenCalledTimes(1)
+    expect(executeMock.mock.calls[0][1].map((p) => p.id)).toEqual([`fresh-${better.id}`])
+    expect(result.current.results).toEqual([
+      { planId: `fresh-${worse.id}`, status: 'failed', error: 'price_moved' },
+      { planId: `fresh-${better.id}`, status: 'confirmed', signature: `sig-fresh-${better.id}` },
+      { planId: `fresh-${garbled.id}`, status: 'failed', error: 'price_moved' },
+    ])
+    expect(en['sell.err.price_moved']).toMatch(/Price moved more than 1%/)
+
+    quoteMock.mockClear()
+    quoteMock.mockResolvedValue([])
+    await act(() => result.current.retryFailed())
+    expect(quoteMock).toHaveBeenCalledTimes(1)
+    expect(quoteMock.mock.calls[0][2].map((r) => r.mint)).toEqual([worse.sell!.mint, garbled.sell!.mint])
+    expect(result.current.phase).toBe('preview')
+  })
+
+  it('does not compare a sell that was not re-quoted', async () => {
+    const plan = quotedAt(sellPlan(sellReq()), '100000')
+    quoteMock.mockResolvedValue([plan])
+    const { result } = setup()
+    await act(() => result.current.planSells([sellReq()], WSOL_MINT))
+    await act(() => result.current.run())
+    expect(executeMock.mock.calls[0][1]).toEqual([plan])
+  })
+})
+
+describe('useRun view-only wallets', () => {
+  it('sends the plans of wallets that can sign and skips the view-only ones', async () => {
+    const VIEW = Keypair.generate().publicKey.toBase58()
+    const keyed = rpcPlan([action()])
+    const viewOnly = rpcPlan([action(VIEW)])
+    const keyedSell = sellPlan(sellReq())
+    const viewSell = sellPlan(sellReq(VIEW))
+    buildMock.mockImplementation(async (_c, g) => (g.owner === OWNER ? [keyed] : [viewOnly]))
+    const { result } = setup()
+
+    await act(() => result.current.plan(new Map([[OWNER, keyed.actions], [VIEW, viewOnly.actions]])))
+    expect(result.current.funding.has(VIEW)).toBe(false)
+    await act(() => result.current.run())
+
+    expect(executeMock).toHaveBeenCalledTimes(1)
+    expect(executeMock.mock.calls[0][1]).toEqual([keyed])
+    expect([...executeMock.mock.calls[0][2].keys()]).toEqual([OWNER])
+    expect(result.current.results).toEqual([
+      { planId: keyed.id, status: 'confirmed', signature: `sig-${keyed.id}` },
+      { planId: viewOnly.id, status: 'failed', error: TX_ERROR.noSigner },
+    ])
+
+    executeMock.mockClear()
+    quoteMock.mockResolvedValue([keyedSell, viewSell])
+    await act(() => result.current.planSells([sellReq(), sellReq(VIEW)], WSOL_MINT))
+    await act(() => result.current.run())
+    expect(refreshMock.mock.calls.at(-1)?.[2]).toEqual([keyedSell])
+    expect(executeMock.mock.calls.map((c) => c[1])).toEqual([[keyedSell]])
+    expect(result.current.results.find((r) => r.planId === viewSell.id)).toEqual({
+      planId: viewSell.id,
+      status: 'failed',
+      error: TX_ERROR.noSigner,
+    })
+  })
+})
+
 describe('useRun retry', () => {
   it('re-plans only the retryable actions into a new preview', async () => {
     const ok = rpcPlan([action()])

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { Keypair } from '@solana/web3.js'
 import bs58 from 'bs58'
-import { addr, fixtureAccount, mockApis, OWNER, type MockOptions } from './fixtures/rpc-mock'
+import { addr, fixtureAccount, mockApis, NFT_IMAGE, OWNER, type MockOptions } from './fixtures/rpc-mock'
 
 // Execution is unit-tested only: these tests stop at the preview and never press Sign & send.
 
@@ -160,4 +160,37 @@ test('spam NFT candidates are selected on request and burned without typing BURN
   await expect(dialog.getByTestId('preview-total-reclaim')).toHaveText(/≈/)
   await expect(dialog.getByLabel('Type BURN to confirm')).toHaveCount(0)
   await expect(signButton(page)).toBeEnabled()
+})
+
+test('NFT images are not loaded until the user turns them on', async ({ page }) => {
+  const imageRequests: string[] = []
+  page.on('request', (req) => {
+    if (req.url() === NFT_IMAGE) imageRequests.push(req.url())
+  })
+  await mockApis(page)
+  await openMany(page)
+  await addAddresses(page, OWNER)
+  await scan(page)
+  await page.getByRole('tab', { name: 'NFTs' }).click()
+
+  const card = page.getByTestId(`nft-${addr(15)}`)
+  await card.scrollIntoViewIfNeeded()
+  await expect(card).toContainText('Free Mint #1')
+  const toggle = page.getByRole('checkbox', { name: 'Show images' })
+  await expect(toggle).not.toBeChecked()
+  await expect(card.getByTestId('nft-placeholder')).toBeVisible()
+  await expect(card.locator('img')).toHaveCount(0)
+  // Switching tabs and coming back renders the grid again; still nothing is fetched.
+  await page.getByRole('tab', { name: 'Cleanup' }).click()
+  await page.getByRole('tab', { name: 'NFTs' }).click()
+  await expect(card.getByTestId('nft-placeholder')).toBeVisible()
+  expect(imageRequests).toEqual([])
+
+  // The same page does fetch the image once asked to, so the check above can see a request.
+  const fetched = page.waitForRequest(NFT_IMAGE)
+  await toggle.check()
+  await card.scrollIntoViewIfNeeded()
+  await fetched
+  await expect(card.locator('img')).toHaveAttribute('src', NFT_IMAGE)
+  await expect(card.getByTestId('nft-placeholder')).toHaveCount(0)
 })

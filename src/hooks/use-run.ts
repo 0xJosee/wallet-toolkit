@@ -77,17 +77,42 @@ const IDLE: Snapshot = {
   plannedAt: 0,
 }
 
-/** A plan goes out only if it simulated cleanly in the preview and its fee payer can pay. */
-export function isSendable(plan: PlannedTx, funding: Funding): boolean {
-  return plan.simulation.ok && funding.get(plan.feePayer) !== 'needs_sol'
+type SignerFor = RunDeps['signerFor']
+
+/** Every address that must sign the plan (owner and fee payer) has a signer: not view-only. */
+export function canSign(plan: PlannedTx, signerFor: SignerFor): boolean {
+  return signerFor(plan.owner) !== null && signerFor(plan.feePayer) !== null
+}
+
+/**
+ * A plan goes out only if it simulated cleanly in the preview, every address in it can sign
+ * (view-only wallets are skipped) and its fee payer can pay.
+ */
+export function isSendable(plan: PlannedTx, funding: Funding, signerFor: SignerFor): boolean {
+  return plan.simulation.ok && canSign(plan, signerFor) && funding.get(plan.feePayer) !== 'needs_sol'
+}
+
+/** Sell error code of a re-quoted sell whose output fell too far below the previewed one. */
+export const PRICE_MOVED = 'price_moved'
+
+/**
+ * A re-quoted sell may be sent only if its output is at least 99 % of the output the user saw
+ * in the preview. Anything that cannot be compared counts as moved.
+ */
+export function keepsPreviewedPrice(previewed: PlannedTx, fresh: PlannedTx): boolean {
+  const before = previewed.sell?.outAmount
+  const after = fresh.sell?.outAmount
+  if (!before || !after || !/^\d+$/.test(before) || !/^\d+$/.test(after)) return false
+  return BigInt(after) * 100n >= BigInt(before) * 99n
 }
 
 const isFinal = (r: TxResult | undefined) => r?.status === 'confirmed' || r?.status === 'failed'
 
-function fundingOf(plans: PlannedTx[], balances: Map<string, bigint>): Funding {
+/** Fee check over the plans that can go out: simulated cleanly and not view-only. */
+function fundingOf(plans: PlannedTx[], d: RunDeps): Funding {
   return checkFeeFunding(
-    plans.filter((p) => p.simulation.ok),
-    balances,
+    plans.filter((p) => p.simulation.ok && canSign(p, d.signerFor)),
+    d.balances,
   )
 }
 
@@ -210,7 +235,7 @@ export function useRun(deps: RunDeps): RunApi {
         .map(([owner, actions]) => ({ owner, feePayer: d.feePayerFor(owner), actions }))
       const { plans, errors } = await buildGroups(d, groups)
       if (gen !== m.generation) return
-      set({ phase: 'preview', plans, planErrors: errors, funding: fundingOf(plans, d.balances), plannedAt: clock(d) })
+      set({ phase: 'preview', plans, planErrors: errors, funding: fundingOf(plans, d), plannedAt: clock(d) })
     },
     [set],
   )
@@ -224,7 +249,7 @@ export function useRun(deps: RunDeps): RunApi {
       set({ ...IDLE, phase: 'planning' })
       const { plans, unquotable } = await quote(d, reqs, outputMint)
       if (gen !== m.generation) return
-      set({ phase: 'preview', plans, unquotable, funding: fundingOf(plans, d.balances), plannedAt: clock(d) })
+      set({ phase: 'preview', plans, unquotable, funding: fundingOf(plans, d), plannedAt: clock(d) })
     },
     [set],
   )
@@ -254,18 +279,20 @@ export function useRun(deps: RunDeps): RunApi {
         plans = await rebuildRpc(d, plans)
         set({ plans })
       }
-      const funding = fundingOf(plans, d.balances)
+      const funding = fundingOf(plans, d)
       set({ funding })
+      const sendable = (p: PlannedTx) => isSendable(p, funding, d.signerFor)
       for (const p of plans) {
         if (!p.simulation.ok) record({ planId: p.id, status: 'failed', error: p.simulation.error })
-        else if (!isSendable(p, funding)) record({ planId: p.id, status: 'failed', error: en['tx.err.noFeeSol'] })
+        else if (!canSign(p, d.signerFor)) record({ planId: p.id, status: 'failed', error: TX_ERROR.noSigner })
+        else if (!sendable(p)) record({ planId: p.id, status: 'failed', error: en['tx.err.noFeeSol'] })
       }
-      const signers = signerMap(plans, d.signerFor)
+      const signers = signerMap(plans.filter(sendable), d.signerFor)
 
-      const rpc = plans.filter((p) => p.via === 'rpc' && isSendable(p, funding))
+      const rpc = plans.filter((p) => p.via === 'rpc' && sendable(p))
       if (rpc.length > 0) await execute(rpc, signers)
 
-      for (const chunk of chunkSells(plans.filter((p) => p.via === 'jupiter' && isSendable(p, funding)))) {
+      for (const chunk of chunkSells(plans.filter((p) => p.via === 'jupiter' && sendable(p)))) {
         let fresh: PlannedTx[] | null = null
         try {
           fresh = await refreshStale(d.jup, d.conn, chunk, clock(d))
@@ -280,9 +307,16 @@ export function useRun(deps: RunDeps): RunApi {
         const refreshed = fresh
         const replaced = new Map(chunk.map((p, i) => [p.id, refreshed[i]]))
         plans = plans.map((p) => replaced.get(p.id) ?? p)
+        // A re-quoted order is signed only if its price is still what the user reviewed.
+        const toSend = chunk.flatMap((previewed, i) => {
+          const next = refreshed[i]
+          if (next === previewed || !next.simulation.ok || keepsPreviewedPrice(previewed, next)) return [next]
+          record({ planId: next.id, status: 'failed', error: PRICE_MOVED })
+          return []
+        })
         set({ plans })
         publish()
-        await execute(fresh, signers)
+        if (toSend.length > 0) await execute(toSend, signers)
       }
     } catch {
       // Unexpected: whatever has no final result may have been sent, so it is never retried (below).
@@ -345,7 +379,7 @@ export function useRun(deps: RunDeps): RunApi {
       plans,
       planErrors: built.errors,
       unquotable: quoted.flatMap((q) => q.unquotable),
-      funding: fundingOf(plans, d.balances),
+      funding: fundingOf(plans, d),
       plannedAt: clock(d),
     })
   }, [set])

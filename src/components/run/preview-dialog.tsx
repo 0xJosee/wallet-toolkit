@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { USDC_MINT, WSOL_MINT } from '@/config/constants'
-import { isSendable, type RunApi } from '@/hooks/use-run'
+import { canSign, isSendable, type RunApi } from '@/hooks/use-run'
 import { lamportsToSol, rawToUi, shortAddr } from '@/lib/format'
 import { t } from '@/lib/i18n'
 import { sellErrorText } from '@/solana/ops/sell'
@@ -35,10 +35,9 @@ function outAmount(raw: string, outputMint: string): { amount: string; symbol: s
   return { amount: rawToUi(BigInt(raw), token.decimals), symbol: token.symbol }
 }
 
-/** Plans that passed simulation: the only ones whose SOL can come back. */
+/** SOL returned by the plans given (pass only the ones that will be sent). */
 function reclaimOf(plans: PlannedTx[]): { lamports: bigint; estimate: boolean } {
-  const ok = plans.filter((p) => p.simulation.ok)
-  const actions = ok.flatMap((p) => p.actions)
+  const actions = plans.flatMap((p) => p.actions)
   return { lamports: sum(actions.map((a) => a.reclaimLamports)), estimate: actions.some((a) => a.reclaimIsEstimate) }
 }
 
@@ -76,7 +75,7 @@ function SellQuote({ plan }: { plan: PlannedTx }) {
   )
 }
 
-function PlanLine({ plan, index }: { plan: PlannedTx; index: number }) {
+function PlanLine({ plan, index, viewOnly }: { plan: PlannedTx; index: number; viewOnly: boolean }) {
   const sim = plan.simulation
   return (
     <li data-testid={`plan-${plan.id}`} className="border-rule space-y-1 rounded-md border px-3 py-2 text-sm">
@@ -88,9 +87,14 @@ function PlanLine({ plan, index }: { plan: PlannedTx; index: number }) {
       </ul>
       <SellQuote plan={plan} />
       <p className="font-mono text-[12px]">
-        {sim.ok ? (
-          <span className="text-ink-muted">{t('preview.simOk')}</span>
-        ) : (
+        {sim.ok ? <span className="text-ink-muted">{t('preview.simOk')}</span> : null}
+        {sim.ok && viewOnly ? (
+          <span className="text-brand">
+            {' · '}
+            {t('preview.notSent')}: {t('preview.viewOnly')}
+          </span>
+        ) : null}
+        {sim.ok ? null : (
           <span className="text-brand">
             {t('preview.notSent')}: {txErrorText(plan, sim.error, sim.logs)}
           </span>
@@ -111,8 +115,10 @@ function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; 
   const needsSol = payers.some((p) => run.funding.get(p) === 'needs_sol')
   const planError = run.planErrors.get(owner)
   const unquotable = run.unquotable.filter((u) => u.req.owner === owner)
-  const reclaim = reclaimOf(plans)
-  const fee = sum(plans.filter((p) => p.simulation.ok).map((p) => p.estFeeLamports))
+  // Amounts cover only what Sign & send will send: not failed, view-only or unfunded plans.
+  const going = plans.filter((p) => isSendable(p, run.funding, signerFor))
+  const reclaim = reclaimOf(going)
+  const fee = sum(going.map((p) => p.estFeeLamports))
   const onlySells = plans.length > 0 && plans.every((p) => p.via === 'jupiter')
 
   return (
@@ -134,7 +140,7 @@ function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; 
       {plans.length > 0 ? (
         <ol className="space-y-2">
           {plans.map((p, i) => (
-            <PlanLine key={p.id} plan={p} index={i} />
+            <PlanLine key={p.id} plan={p} index={i} viewOnly={!canSign(p, signerFor)} />
           ))}
         </ol>
       ) : null}
@@ -165,12 +171,12 @@ function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; 
   )
 }
 
-/** Expected output of the sells that passed simulation, per output token. */
+/** Expected output of the sells given (pass only the ones that will be sent), per output token. */
 function expectedOutputs(plans: PlannedTx[]): string[] {
   const totals = new Map<string, bigint>()
   for (const p of plans) {
     const s = p.sell
-    if (!p.simulation.ok || !s || !OUTPUT_TOKENS[s.outputMint] || !/^\d+$/.test(s.outAmount)) continue
+    if (!s || !OUTPUT_TOKENS[s.outputMint] || !/^\d+$/.test(s.outAmount)) continue
     totals.set(s.outputMint, (totals.get(s.outputMint) ?? 0n) + BigInt(s.outAmount))
   }
   return [...totals].map(([mint, raw]) => `${rawToUi(raw, OUTPUT_TOKENS[mint].decimals)} ${OUTPUT_TOKENS[mint].symbol}`)
@@ -182,13 +188,14 @@ function PreviewBody({ run, signerFor }: { run: RunApi; signerFor: SignerFor }) 
   const owners = [
     ...new Set([...plans.map((p) => p.owner), ...run.planErrors.keys(), ...run.unquotable.map((u) => u.req.owner)]),
   ]
-  const viewOnly = plans.some((p) => !signerFor(p.owner) || !signerFor(p.feePayer))
-  const sendable = plans.filter((p) => isSendable(p, run.funding))
+  // View-only wallets are skipped; only a review with nothing signable is blocked as view-only.
+  const nothingSignable = plans.length > 0 && !plans.some((p) => canSign(p, signerFor))
+  const sendable = plans.filter((p) => isSendable(p, run.funding, signerFor))
   const needsConfirm = plans.some((p) => p.actions.some((a) => a.burn?.requiresTypedConfirm))
-  const canSign = run.phase === 'preview' && !viewOnly && sendable.length > 0 && (!needsConfirm || isBurnConfirmed(typed))
-  const reclaim = reclaimOf(plans)
-  const fees = sum(plans.filter((p) => p.simulation.ok).map((p) => p.estFeeLamports))
-  const outputs = expectedOutputs(plans)
+  const ready = run.phase === 'preview' && sendable.length > 0 && (!needsConfirm || isBurnConfirmed(typed))
+  const reclaim = reclaimOf(sendable)
+  const fees = sum(sendable.map((p) => p.estFeeLamports))
+  const outputs = expectedOutputs(sendable)
   const hasRpc = plans.some((p) => p.via === 'rpc')
 
   if (owners.length === 0) return <p className="text-ink-muted text-sm">{t('preview.nothing')}</p>
@@ -221,10 +228,10 @@ function PreviewBody({ run, signerFor }: { run: RunApi; signerFor: SignerFor }) 
       {needsConfirm ? <TypedConfirm value={typed} onChange={setTyped} /> : null}
 
       <div className="flex flex-wrap items-center gap-4">
-        <Button data-testid="sign-and-send" variant="primary" disabled={!canSign} onClick={() => void run.run()}>
-          {viewOnly ? t('preview.viewOnly') : t('preview.sign')}
+        <Button data-testid="sign-and-send" variant="primary" disabled={!ready} onClick={() => void run.run()}>
+          {nothingSignable ? t('preview.viewOnly') : t('preview.sign')}
         </Button>
-        {!viewOnly && plans.length > 0 && sendable.length === 0 ? (
+        {!nothingSignable && plans.length > 0 && sendable.length === 0 ? (
           <span className="text-brand text-sm">{t('preview.noneSendable')}</span>
         ) : null}
       </div>

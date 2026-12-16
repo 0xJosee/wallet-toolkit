@@ -64,6 +64,8 @@ function Tools({
   onReviewSells: (reqs: SellRequest[], outputMint: string) => void
 }) {
   const [tool, setTool] = useState<ToolId>('cleanup')
+  // NFT images stay off until asked for, for this page visit only (never saved).
+  const [showNftImages, setShowNftImages] = useState(false)
   return (
     <section aria-labelledby="tools-title" className="space-y-5">
       <h2 id="tools-title" className="font-serif text-2xl font-medium tracking-tight">
@@ -88,7 +90,14 @@ function Tools({
         <SellTool key={stamp} classified={classified} busy={busy} blocked={sellBlocked} onReview={onReviewSells} />
       </div>
       <div role="tabpanel" hidden={tool !== 'nfts'}>
-        <NftTool key={stamp} scans={scans} busy={busy} onReview={onReview} />
+        <NftTool
+          key={stamp}
+          scans={scans}
+          busy={busy}
+          showImages={showNftImages}
+          onShowImagesChange={setShowNftImages}
+          onReview={onReview}
+        />
       </div>
       <div role="tabpanel" hidden={tool !== 'stake'}>
         <StakeTool key={stamp} scans={scans} busy={busy} onReview={onReview} />

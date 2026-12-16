@@ -128,6 +128,8 @@ describe('txErrorText', () => {
     expect(txErrorText(s, 'network')).toBe(en['tx.err.network'])
     expect(txErrorText(s, 'rejected')).toBe(en['tx.err.rejected'])
     expect(txErrorText(s, 'outcome_unknown')).toBe(en['tx.err.outcomeUnknown'])
+    expect(txErrorText(s, 'price_moved')).toBe(en['sell.err.price_moved'])
+    expect(txErrorText(s, 'no_signer')).toBe(en['tx.err.noSigner'])
     expect(txErrorText(s, 'Slippage exceeded <b>raw</b>')).toBe(en['tx.err.generic'])
   })
 
@@ -170,6 +172,27 @@ describe('PreviewDialog Sign & send', () => {
     show(runApi({ plans: [plan()] }), () => null)
     expect(signButton().disabled).toBe(true)
     expect(signButton().textContent).toBe(en['preview.viewOnly'])
+  })
+
+  it('goes ahead for the wallets that can sign and marks the view-only ones as skipped', () => {
+    const VIEW = Keypair.generate().publicKey.toBase58()
+    const keyed = plan()
+    const viewOnly = plan({ owner: VIEW, feePayer: VIEW, actions: [action({ owner: VIEW })] })
+    const run = runApi({ plans: [keyed, viewOnly] })
+    show(run)
+
+    expect(signButton().disabled).toBe(false)
+    expect(signButton().textContent).toBe(en['preview.sign'])
+    expect(screen.getByTestId(`preview-wallet-${VIEW}`).textContent).toContain(en['preview.viewOnly'])
+    expect(screen.getByTestId(`plan-${viewOnly.id}`).textContent).toContain(
+      `${en['preview.notSent']}: ${en['preview.viewOnly']}`,
+    )
+    expect(screen.getByTestId(`preview-wallet-${OWNER}`).textContent).not.toContain(en['preview.viewOnly'])
+    expect(screen.getByTestId(`plan-${keyed.id}`).textContent).not.toContain(en['preview.notSent'])
+    // Totals cover what this click sends: the keyed wallet only.
+    expect(screen.getByTestId('preview-total-reclaim').textContent).toBe('0.00203928 SOL')
+    fireEvent.click(signButton())
+    expect(run.run).toHaveBeenCalledTimes(1)
   })
 
   it('blocks a wallet whose fee payer needs SOL', () => {

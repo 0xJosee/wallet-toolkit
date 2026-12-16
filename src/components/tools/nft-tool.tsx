@@ -43,10 +43,15 @@ const imageSrc = (n: NftRow) => (n.image && /^(https:\/\/|data:image\/)/i.test(n
 export function NftTool({
   scans,
   busy,
+  showImages,
+  onShowImagesChange,
   onReview,
 }: {
   scans: Map<string, WalletScan>
   busy: boolean
+  /** Off by default: an image URL points at a server of the NFT creator's choosing. */
+  showImages: boolean
+  onShowImagesChange: (on: boolean) => void
   onReview: (actionsByOwner: Map<string, Action[]>) => void
 }) {
   const wallets = useMemo(
@@ -86,9 +91,24 @@ export function NftTool({
   return (
     <div className="space-y-5">
       <p className="text-ink-muted max-w-[70ch] text-sm">{t('nft.intro')}</p>
-      <Button onClick={selectCandidates} disabled={busy || items.length === 0}>
-        {t('nft.selectSpam')}
-      </Button>
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <Button onClick={selectCandidates} disabled={busy || items.length === 0}>
+            {t('nft.selectSpam')}
+          </Button>
+          <label className="inline-flex items-center gap-2 font-mono text-[12.5px]">
+            <Checkbox
+              checked={showImages}
+              aria-describedby="nft-images-hint"
+              onChange={(e) => onShowImagesChange(e.currentTarget.checked)}
+            />
+            {t('nft.showImages')}
+          </label>
+        </div>
+        <p id="nft-images-hint" className="text-ink-faint text-[12.5px]">
+          {t('nft.showImagesHint')}
+        </p>
+      </div>
       {items.length === 0 && wallets.every((w) => w.dasAvailable) ? (
         <p className="text-ink-muted text-sm">{t('nft.empty')}</p>
       ) : null}
@@ -99,7 +119,8 @@ export function NftTool({
             {w.dasAvailable ? null : <p className="text-brand text-sm">{t('nft.unavailable')}</p>}
             <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               {w.items.map(({ n, burnable }) => {
-                const src = imageSrc(n)
+                // Hidden images are not rendered at all, so the browser makes no request for them.
+                const src = showImages ? imageSrc(n) : null
                 const name = n.name || t('nft.untitled')
                 return (
                   <li
@@ -108,6 +129,14 @@ export function NftTool({
                     className={`border-rule rounded-lg border p-3 ${burnable ? '' : 'opacity-50'}`}
                   >
                     <div className="bg-brand-soft mb-2 aspect-square overflow-hidden rounded-md">
+                      {showImages ? null : (
+                        <div
+                          data-testid="nft-placeholder"
+                          className="border-rule bg-paper text-ink-faint flex size-full items-center justify-center rounded-md border font-mono text-[11.5px]"
+                        >
+                          {t('nft.imageHidden')}
+                        </div>
+                      )}
                       {src ? (
                         <Image
                           src={src}

@@ -30,6 +30,7 @@ export const en = {
   'sell.err.order_unavailable': 'No swap could be prepared for this token, for example because the balance is too low.',
   'sell.err.order_invalid': 'The swap order did not match this sale, so it was discarded.',
   'sell.err.order_unsafe': 'The swap order would change more than the intended sale, so it was discarded.',
+  'sell.err.price_moved': 'Price moved more than 1% since review. Review again to see the new price.',
 
   'workspace.loading': 'Loading the toolkit…',
   'mode.label': 'Wallet mode',
@@ -213,6 +214,9 @@ export const en = {
   'nft.notBurnable': 'Cannot be burned here',
   'nft.unavailable': 'NFT data is unavailable from this RPC for this wallet.',
   'nft.empty': 'No NFTs in the scanned wallets.',
+  'nft.showImages': 'Show images',
+  'nft.showImagesHint': 'Images load from the servers each NFT points to, which can see your IP address. Off by default.',
+  'nft.imageHidden': 'Image hidden',
 
   'stake.intro': 'Withdraw inactive stake to the wallet, or start deactivating active stake.',
   'stake.caption': 'Stake accounts of {address}',
