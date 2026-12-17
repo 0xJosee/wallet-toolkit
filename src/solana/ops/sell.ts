@@ -454,8 +454,8 @@ async function quoteOne(
     if (!accounts || !stateSafe(addrs, pre, accounts, req.rawAmount, estFeeLamports, req.owner, outputMint, credit)) {
       return { req, error: 'order_unsafe' }
     }
-    // What the user receives must be close to what the preview shows ("Expected ..."): imported keys
-    // sign without a wallet preview, so this is the only guard against an order that pays too little.
+    // What the user receives must be close to what the preview shows ("Expected ..."): the order comes
+    // from a third party, so the app checks its proceeds before it asks the wallet to sign.
     const proceeds = simulatedProceeds(
       pre,
       accounts,

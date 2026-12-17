@@ -444,9 +444,9 @@ async function runOwner(
 }
 
 /**
- * signAll calls go through one queue per signer object, so a wallet shared by several owners (a
- * sponsor, or an owner that also sponsors) never gets overlapping prompts. A signer that timed out
- * is not prompted again in this run: its unanswered prompt may still be open.
+ * signAll calls go through one queue per signer object, so a wallet that signs for several plans
+ * (as owner, fee payer or both) never gets overlapping prompts. A signer that timed out is not
+ * prompted again in this run: its unanswered prompt may still be open.
  */
 function makeSign(timeoutMs: number): Ctx['sign'] {
   const queues = new Map<SolSigner, Promise<void>>()

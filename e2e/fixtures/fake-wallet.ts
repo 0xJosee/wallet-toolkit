@@ -124,9 +124,10 @@ function installFakeWallet({
 /**
  * Installs the fake wallet in every document `page` loads; it offers `address` on connect. By default
  * it registers before the app starts, as an extension does. With `late` it registers once the page
- * is running (in `connectWallet`): tests that switch accounts need that, because under React Strict
- * Mode (`next dev` only) the wallet adapter of a wallet registered before the app loses its
- * subscription to the wallet's change events.
+ * is running (in `connectWallet`). Account-switch tests that also run under `next dev` need `late`:
+ * there, React Strict Mode makes the wallet adapter of a wallet registered before the app lose its
+ * subscription to the wallet's change events. The early-registration switch test runs on the
+ * production build only.
  */
 export async function installWallet(page: Page, address: string, opts: { late?: boolean } = {}): Promise<void> {
   await page.addInitScript(installFakeWallet, {

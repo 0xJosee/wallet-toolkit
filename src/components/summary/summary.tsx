@@ -113,7 +113,7 @@ export function Summary({
       ) : null}
       {errors.size > 0 ? (
         <p data-testid="summary-wallet-errors" className="text-brand text-sm">
-          {t('summary.walletErrors', { count: errors.size })}
+          {t('summary.walletErrors')}
         </p>
       ) : null}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -135,7 +135,7 @@ export function Summary({
           value={nftsKnown ? String(totals.burnableNfts) : na}
           hint={
             totals.walletsWithoutNftData > 0
-              ? t('summary.nftsUnavailable', { count: totals.walletsWithoutNftData })
+              ? t('summary.nftsUnavailable')
               : t('summary.nftsHint')
           }
         />

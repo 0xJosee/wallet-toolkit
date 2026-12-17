@@ -53,13 +53,13 @@ export const en = {
   'summary.dustHint': 'Tokens: {count}, each under {threshold}',
   'summary.nfts': 'Spam NFTs',
   'summary.nftsHint': 'Burnable, no verified collection',
-  'summary.nftsUnavailable': 'NFT data unavailable from this RPC for {count} wallet(s)',
+  'summary.nftsUnavailable': 'NFT data is unavailable from this RPC for this wallet',
   'summary.delegations': 'Delegations',
   'summary.delegationsHint': 'Token accounts another address can spend from',
   'summary.stake': 'Withdrawable stake',
   'summary.stakeHint': 'Inactive stake accounts',
   'summary.unavailable': '—',
-  'summary.walletErrors': 'Wallets that could not be scanned: {count}. The totals leave them out.',
+  'summary.walletErrors': 'The wallet could not be scanned, so there are no totals.',
   'summary.enrichFailed':
     'Token prices could not be loaded, so rent and dust totals are unavailable. Scan again to retry.',
   'summary.scanFailed': 'The scan could not finish. Scan again to retry.',
@@ -130,7 +130,7 @@ export const en = {
   'cleanup.frozen': 'Frozen: left as is',
   'cleanup.nft': 'See the NFTs tab',
   'cleanup.revokeByClose': 'Removed by closing',
-  'cleanup.empty': 'No token accounts in the scanned wallets.',
+  'cleanup.empty': 'No token accounts in this wallet.',
 
   'sell.intro': 'Sell tokens through Jupiter. Each sale is quoted and simulated before you sign.',
   'sell.output': 'Receive',
@@ -140,7 +140,7 @@ export const en = {
   'sell.notAta': 'Not the main account for this token, so it cannot be sold here.',
   'sell.isOutput': 'Already the output token.',
   'sell.expected': 'Expected output: ≈ {value} in {token}, before fees and price impact. Exact quotes come with the review.',
-  'sell.empty': 'No priced tokens to sell in the scanned wallets.',
+  'sell.empty': 'No priced tokens to sell in this wallet.',
 
   'nft.intro':
     'Burn spam NFTs to reclaim their rent. Burning an NFT from a verified collection asks you to type BURN.',
@@ -154,7 +154,7 @@ export const en = {
   'nft.notBurnable.cnft': 'Compressed: no rent to reclaim',
   'nft.notBurnable': 'Cannot be burned here',
   'nft.unavailable': 'NFT data is unavailable from this RPC for this wallet.',
-  'nft.empty': 'No NFTs in the scanned wallets.',
+  'nft.empty': 'No NFTs in this wallet.',
   'nft.showImages': 'Show images',
   'nft.showImagesHint': 'Images load from the servers each NFT points to, which can see your IP address. Off by default.',
   'nft.imageHidden': 'Image hidden',
@@ -170,7 +170,7 @@ export const en = {
   'stake.status.deactivating': 'deactivating',
   'stake.status.inactive': 'inactive',
   'stake.locked': 'locked',
-  'stake.empty': 'No stake accounts in the scanned wallets.',
+  'stake.empty': 'No stake accounts in this wallet.',
 
   'preview.title': 'Review',
   'preview.titleRunning': 'Sending',
@@ -209,5 +209,5 @@ export const en = {
   'progress.explorer': 'Solscan',
   'progress.summary': 'Confirmed: {confirmed} · Failed: {failed}',
   'progress.retry': 'Retry failed',
-  'progress.rescan': 'The wallets are rescanned after each run.',
+  'progress.rescan': 'The wallet is rescanned after each run.',
 } as const

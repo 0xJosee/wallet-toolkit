@@ -48,21 +48,37 @@ test('the connected wallet is scanned and summarized', async ({ page }) => {
   await expect(page.getByTestId('summary-nfts')).toHaveText('1')
 })
 
-test('switching account in the wallet rescans the new address', async ({ page }) => {
+/** Connects `first`, scans it, switches the wallet to `second` and expects `second` rescanned without a click. */
+async function expectSwitchRescans(page: Page, opts: { late: boolean }) {
   const first = newAddress()
   const second = newAddress()
   // Only the second account holds the fixture accounts.
   await mockApis(page, { owner: second })
-  await openConnected(page, first, { late: true })
+  await openConnected(page, first, opts)
   await scanButton(page).click()
   await expect(page.getByTestId('summary-nfts')).toHaveText('0')
 
   await switchAccount(page, second)
   await expect(page.getByTestId(`wallet-${second}`)).toBeVisible()
   await expect(page.getByTestId(`wallet-${first}`)).toHaveCount(0)
-  // No click on Scan: the switch alone rescans.
   await expect(page.getByTestId('summary-nfts')).toHaveText('1')
   await expect(page.getByTestId('summary-reclaim')).toHaveText(/0\.00407856 SOL/)
+}
+
+test('switching account in the wallet rescans the new address', async ({ page }) => {
+  await expectSwitchRescans(page, { late: true })
+})
+
+test('switching account in a wallet registered before the app, as an extension is, rescans the new address', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.build !== 'production',
+    'Production build only: under React Strict Mode (next dev), @solana/wallet-standard-wallet-adapter-react ' +
+      'destroys the adapter of a wallet registered before the app, which drops its subscription to the ' +
+      "wallet's change events, so account switches never reach the page.",
+  )
+  await expectSwitchRescans(page, { late: false })
 })
 
 test('without NEXT_PUBLIC_REPO_URL no link to github.com is rendered', async ({ page }) => {
@@ -119,6 +135,6 @@ test('missing NFT data reads as unavailable, not as zero', async ({ page }) => {
 
   await expect(page.getByTestId('summary-reclaim')).toHaveText(/0\.00407856 SOL/)
   await expect(page.getByTestId('summary-nfts')).toHaveText('—')
-  await expect(page.getByTestId('summary-nfts-hint')).toHaveText('NFT data unavailable from this RPC for 1 wallet(s)')
+  await expect(page.getByTestId('summary-nfts-hint')).toHaveText('NFT data is unavailable from this RPC for this wallet')
   await expect(page.getByRole('main')).toContainText('NFTs unavailable')
 })
