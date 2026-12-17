@@ -37,7 +37,7 @@ function requestValues(r: Request): unknown[] {
   return out
 }
 
-test('the page has no text or password field, and requests carry public data only', async ({ page }) => {
+test('no textarea or password field on the page', async ({ page }) => {
   // The check below would catch a secret key in any of these forms, and passes a public key.
   const sample = Keypair.generate().secretKey
   for (const form of [bs58.encode(sample), Buffer.from(sample).toString('hex'), Buffer.from(sample).toString('base64'), Array.from(sample)]) {
@@ -50,7 +50,10 @@ test('the page has no text or password field, and requests carry public data onl
   page.on('request', (r) => seen.push(r))
   await mockApis(page, { owner })
   await installWallet(page, owner)
-  // Hidden tab panels and closed dialogs stay in the DOM, so a count covers them too.
+  // Hidden tab panels stay in the DOM, so each count covers every tool. A closed dialog renders
+  // nothing (`Dialog` mounts its children only while open), so the review is counted while it is
+  // open. Settings is left closed on purpose: its Jupiter API key field is a password input for an
+  // API key, not for a wallet key. The same run also checks that requests carry public data only.
   const keyFields = page.locator('textarea, input[type="password"]')
 
   await page.goto('/')

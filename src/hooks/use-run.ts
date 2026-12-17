@@ -27,7 +27,7 @@ export interface RunDeps {
   conn: Connection
   jup: JupiterClient
   settings: Settings
-  /** Signer for an address, or null when it is view-only. Must return the same object for the same address. */
+  /** Signer for an address, or null when its wallet is not connected. Must return the same object for the same address. */
   signerFor(address: string): SolSigner | null
   /** Fee payer for the rpc transactions of `owner` (the page passes the owner itself). */
   feePayerFor(owner: string): string
@@ -79,14 +79,14 @@ const IDLE: Snapshot = {
 
 type SignerFor = RunDeps['signerFor']
 
-/** Every address that must sign the plan (owner and fee payer) has a signer: not view-only. */
+/** Every address that must sign the plan (owner and fee payer) has a signer: its wallet is connected. */
 export function canSign(plan: PlannedTx, signerFor: SignerFor): boolean {
   return signerFor(plan.owner) !== null && signerFor(plan.feePayer) !== null
 }
 
 /**
  * A plan goes out only if it simulated cleanly in the preview, every address in it can sign
- * (view-only wallets are skipped) and its fee payer can pay.
+ * (plans of a wallet that is not connected are skipped) and its fee payer can pay.
  */
 export function isSendable(plan: PlannedTx, funding: Funding, signerFor: SignerFor): boolean {
   return plan.simulation.ok && canSign(plan, signerFor) && funding.get(plan.feePayer) !== 'needs_sol'
@@ -108,7 +108,7 @@ export function keepsPreviewedPrice(previewed: PlannedTx, fresh: PlannedTx): boo
 
 const isFinal = (r: TxResult | undefined) => r?.status === 'confirmed' || r?.status === 'failed'
 
-/** Fee check over the plans that can go out: simulated cleanly and not view-only. */
+/** Fee check over the plans that can go out: simulated cleanly and signable by a connected wallet. */
 function fundingOf(plans: PlannedTx[], d: RunDeps): Funding {
   return checkFeeFunding(
     plans.filter((p) => p.simulation.ok && canSign(p, d.signerFor)),

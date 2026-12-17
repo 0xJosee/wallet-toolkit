@@ -57,17 +57,17 @@ test('burning a valuable token needs BURN typed exactly', async ({ page }) => {
   await expect(signButton(page)).toBeEnabled()
 })
 
+const NOT_CONNECTED = 'Wallet not connected — connect it or switch back to this account.'
+
 test('an open review cannot be signed once the wallet switches to another account', async ({ page }) => {
   const owner = await scanConnectedWallet(page, {}, { late: true })
   await reviewButton(page).click()
   await expect(signButton(page)).toBeEnabled()
 
   await switchAccount(page, newAddress())
-  await expect(preview(page).getByTestId(`preview-wallet-${owner}`)).toContainText(
-    'Wallet not connected — connect it to sign.',
-  )
+  await expect(preview(page).getByTestId(`preview-wallet-${owner}`)).toContainText(NOT_CONNECTED)
   await expect(signButton(page)).toBeDisabled()
-  await expect(signButton(page)).toHaveText('Wallet not connected — connect it to sign.')
+  await expect(signButton(page)).toHaveText(NOT_CONNECTED)
 })
 
 test('a failed simulation is explained in plain words and the transaction is not sent', async ({ page }) => {

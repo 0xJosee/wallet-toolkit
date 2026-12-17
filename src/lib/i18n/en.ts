@@ -17,7 +17,8 @@ export const en = {
   'tx.err.expired': 'The transaction expired before it landed. Try again.',
   'tx.err.tooLarge': 'This action is too large to fit in a single transaction.',
   'tx.err.noSigner': 'The wallet for this address is not connected, so nothing was signed. Connect it and try again.',
-  'tx.err.rejected': 'Signing was cancelled or rejected in the wallet.',
+  'tx.err.rejected':
+    'Nothing was signed: the request was cancelled or rejected in the wallet, or the wallet is no longer connected to this account.',
   'tx.err.outcomeUnknown':
     'The result is unknown: the transaction may have landed. Check the explorer and rescan before trying again.',
   'tx.err.network': 'Could not reach the Solana network. Try again.',
@@ -188,7 +189,7 @@ export const en = {
   'preview.noPrice': 'no price',
   'preview.needsSol':
     'The wallet needs SOL for fees, so these transactions are blocked. Add a little SOL and review again.',
-  'preview.notConnected': 'Wallet not connected — connect it to sign.',
+  'preview.notConnected': 'Wallet not connected — connect it or switch back to this account.',
   'preview.planError': 'Could not prepare transactions for this wallet: {error}',
   'preview.sellOut': 'Expected {amount} {token}',
   'preview.impact': 'price impact {pct}',

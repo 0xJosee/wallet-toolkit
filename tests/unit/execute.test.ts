@@ -916,4 +916,42 @@ describe('signers', () => {
     const s = walletSigner({ publicKey: kp.publicKey, signAllTransactions: async () => [] })
     await expect(s.signAll([twoSignerTx(kp, kp)])).rejects.toThrow()
   })
+
+  it('walletSigner throws without prompting once the wallet holds another key, or none', async () => {
+    const kp = Keypair.generate()
+    let current: PublicKey | null = new PublicKey(kp.publicKey.toBytes())
+    const signAllTransactions = vi.fn(async (t: VersionedTransaction[]) => t)
+    const signTransaction = vi.fn(async (t: VersionedTransaction) => t)
+    const s = walletSigner({
+      publicKey: kp.publicKey,
+      signAllTransactions,
+      signTransaction,
+      currentPublicKey: () => current,
+    })
+    const txs = [twoSignerTx(kp, kp)]
+    expect(await s.signAll(txs)).toEqual(txs)
+
+    current = Keypair.generate().publicKey
+    await expect(s.signAll(txs)).rejects.toThrow()
+    current = null
+    await expect(s.signAll(txs)).rejects.toThrow()
+    expect(signAllTransactions).toHaveBeenCalledTimes(1)
+    expect(signTransaction).not.toHaveBeenCalled()
+  })
+
+  it('a plan whose wallet switched account fails rejected, with no prompt and nothing sent', async () => {
+    const owner = Keypair.generate()
+    const plan = makePlan({ owner })
+    const signAllTransactions = vi.fn(async (t: VersionedTransaction[]) => t)
+    const switched = walletSigner({
+      publicKey: owner.publicKey,
+      signAllTransactions,
+      currentPublicKey: () => Keypair.generate().publicKey,
+    })
+    const { conn, sendRawTransaction } = fakeConn({ status: () => confirmed() })
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, switched]]), noJup(), () => {}, fast)
+    expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'rejected' })
+    expect(signAllTransactions).not.toHaveBeenCalled()
+    expect(sendRawTransaction).not.toHaveBeenCalled()
+  })
 })

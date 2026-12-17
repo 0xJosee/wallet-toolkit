@@ -25,13 +25,25 @@ import { useSettings } from '@/state/settings'
 
 /**
  * The connected wallet as a signer: one object per connected key (and adapter), because the
- * executor serializes wallet prompts per signer object.
+ * executor serializes wallet prompts per signer object. Before each prompt it reads the adapter's
+ * live public key, which the adapter updates before React re-renders: once the wallet has switched
+ * account or disconnected, even mid-run, the signer refuses without prompting, rather than asking
+ * the new account to sign for the old one.
  */
 function useConnectedSigner(): SolSigner | null {
-  const { publicKey, signAllTransactions, signTransaction } = useWallet()
+  const { wallet, publicKey, signAllTransactions, signTransaction } = useWallet()
+  const adapter = wallet?.adapter ?? null
   return useMemo(
-    () => (publicKey ? walletSigner({ publicKey, signAllTransactions, signTransaction }) : null),
-    [publicKey, signAllTransactions, signTransaction],
+    () =>
+      publicKey
+        ? walletSigner({
+            publicKey,
+            signAllTransactions,
+            signTransaction,
+            currentPublicKey: () => adapter?.publicKey,
+          })
+        : null,
+    [adapter, publicKey, signAllTransactions, signTransaction],
   )
 }
 
