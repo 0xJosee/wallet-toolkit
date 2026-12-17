@@ -7,7 +7,6 @@ export const CUSTOM_RPC_HOSTS: readonly string[] = [
   'rpc.ankr.com',
 ]
 
-export const MAX_SHARED_WALLETS = 20
 export const BATCH_CONCURRENCY = 4
 export const DEFAULT_DUST_USD = 1
 export const ORDER_MAX_AGE_MS = 30_000
@@ -24,7 +23,7 @@ export const PORTFOLIO_URL = 'https://0xjosee.dev'
 /**
  * The public source repository: NEXT_PUBLIC_REPO_URL (inlined at build time) when it is an
  * https://github.com/ URL with a path, else null. Every source link reads it through here and is
- * hidden when it is null, so the key-import page never links to an unchecked address.
+ * hidden when it is null, so the page never links to an unchecked address.
  */
 export function repoUrl(raw: string | undefined = process.env.NEXT_PUBLIC_REPO_URL): string | null {
   const value = raw?.trim()

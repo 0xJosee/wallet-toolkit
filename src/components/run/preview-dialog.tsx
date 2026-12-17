@@ -75,7 +75,7 @@ function SellQuote({ plan }: { plan: PlannedTx }) {
   )
 }
 
-function PlanLine({ plan, index, viewOnly }: { plan: PlannedTx; index: number; viewOnly: boolean }) {
+function PlanLine({ plan, index, notConnected }: { plan: PlannedTx; index: number; notConnected: boolean }) {
   const sim = plan.simulation
   return (
     <li data-testid={`plan-${plan.id}`} className="border-rule space-y-1 rounded-md border px-3 py-2 text-sm">
@@ -88,10 +88,10 @@ function PlanLine({ plan, index, viewOnly }: { plan: PlannedTx; index: number; v
       <SellQuote plan={plan} />
       <p className="font-mono text-[12px]">
         {sim.ok ? <span className="text-ink-muted">{t('preview.simOk')}</span> : null}
-        {sim.ok && viewOnly ? (
+        {sim.ok && notConnected ? (
           <span className="text-brand">
             {' · '}
-            {t('preview.notSent')}: {t('preview.viewOnly')}
+            {t('preview.notSent')}: {t('preview.notConnected')}
           </span>
         ) : null}
         {sim.ok ? null : (
@@ -111,11 +111,11 @@ function PlanLine({ plan, index, viewOnly }: { plan: PlannedTx; index: number; v
 function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; signerFor: SignerFor }) {
   const plans = run.plans.filter((p) => p.owner === owner)
   const payers = [...new Set(plans.map((p) => p.feePayer))]
-  const viewOnly = !signerFor(owner) || payers.some((p) => !signerFor(p))
+  const notConnected = !signerFor(owner) || payers.some((p) => !signerFor(p))
   const needsSol = payers.some((p) => run.funding.get(p) === 'needs_sol')
   const planError = run.planErrors.get(owner)
   const unquotable = run.unquotable.filter((u) => u.req.owner === owner)
-  // Amounts cover only what Sign & send will send: not failed, view-only or unfunded plans.
+  // Amounts cover only what Sign & send will send: not failed, unsignable or unfunded plans.
   const going = plans.filter((p) => isSendable(p, run.funding, signerFor))
   const reclaim = reclaimOf(going)
   const fee = sum(going.map((p) => p.estFeeLamports))
@@ -132,7 +132,7 @@ function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; 
           {t('preview.feePaidBy', { address: shortAddr(p) })}
         </p>
       ))}
-      {viewOnly ? <p className="text-brand text-sm">{t('preview.viewOnly')}</p> : null}
+      {notConnected ? <p className="text-brand text-sm">{t('preview.notConnected')}</p> : null}
       {needsSol ? <p className="text-brand text-sm">{t('preview.needsSol')}</p> : null}
       {planError ? (
         <p className="text-brand text-sm">{t('preview.planError', { error: humanizeSimError(planError, []) })}</p>
@@ -140,7 +140,7 @@ function WalletPreview({ owner, run, signerFor }: { owner: string; run: RunApi; 
       {plans.length > 0 ? (
         <ol className="space-y-2">
           {plans.map((p, i) => (
-            <PlanLine key={p.id} plan={p} index={i} viewOnly={!canSign(p, signerFor)} />
+            <PlanLine key={p.id} plan={p} index={i} notConnected={!canSign(p, signerFor)} />
           ))}
         </ol>
       ) : null}
@@ -188,7 +188,7 @@ function PreviewBody({ run, signerFor }: { run: RunApi; signerFor: SignerFor }) 
   const owners = [
     ...new Set([...plans.map((p) => p.owner), ...run.planErrors.keys(), ...run.unquotable.map((u) => u.req.owner)]),
   ]
-  // View-only wallets are skipped; only a review with nothing signable is blocked as view-only.
+  // Plans the connected wallet cannot sign are skipped; only a review with nothing signable is blocked.
   const nothingSignable = plans.length > 0 && !plans.some((p) => canSign(p, signerFor))
   const sendable = plans.filter((p) => isSendable(p, run.funding, signerFor))
   const needsConfirm = plans.some((p) => p.actions.some((a) => a.burn?.requiresTypedConfirm))
@@ -229,7 +229,7 @@ function PreviewBody({ run, signerFor }: { run: RunApi; signerFor: SignerFor }) 
 
       <div className="flex flex-wrap items-center gap-4">
         <Button data-testid="sign-and-send" variant="primary" disabled={!ready} onClick={() => void run.run()}>
-          {nothingSignable ? t('preview.viewOnly') : t('preview.sign')}
+          {nothingSignable ? t('preview.notConnected') : t('preview.sign')}
         </Button>
         {!nothingSignable && plans.length > 0 && sendable.length === 0 ? (
           <span className="text-brand text-sm">{t('preview.noneSendable')}</span>

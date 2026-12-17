@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
-import 'fake-indexeddb/auto'
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Header } from '@/components/layout/header'
-import { MultiPanel } from '@/components/wallets/multi-panel'
 import * as constants from '@/config/constants'
 import { repoUrl } from '@/config/constants'
 
@@ -46,38 +44,20 @@ describe('repoUrl', () => {
   })
 })
 
-describe('source links', () => {
-  it('render no link to github.com when NEXT_PUBLIC_REPO_URL is unset', () => {
+describe('source link', () => {
+  it('renders no link to github.com when NEXT_PUBLIC_REPO_URL is unset', () => {
     vi.stubEnv('NEXT_PUBLIC_REPO_URL', '')
-    const { container } = render(
-      <>
-        <Header />
-        <MultiPanel scans={new Map()} errors={new Map()} />
-      </>,
-    )
+    const { container } = render(<Header />)
     expect(githubLinks(container)).toEqual([])
-    // The key-safety note stays; only the link goes.
-    expect(container.textContent).toContain('Keys never leave this browser.')
-    expect(container.textContent).not.toContain('Code is open source')
   })
-  it('render no link for a URL that is not on github.com', () => {
+  it('renders no link for a URL that is not on github.com', () => {
     vi.stubEnv('NEXT_PUBLIC_REPO_URL', 'https://github.com.evil.example/x/y')
-    const { container } = render(
-      <>
-        <Header />
-        <MultiPanel scans={new Map()} errors={new Map()} />
-      </>,
-    )
+    const { container } = render(<Header />)
     expect(container.querySelectorAll('a[href*="evil"]')).toHaveLength(0)
   })
-  it('link the header and the key note to the configured repository', () => {
+  it('links the header to the configured repository', () => {
     vi.stubEnv('NEXT_PUBLIC_REPO_URL', REPO)
-    const { container } = render(
-      <>
-        <Header />
-        <MultiPanel scans={new Map()} errors={new Map()} />
-      </>,
-    )
-    expect(githubLinks(container).map((a) => a.href)).toEqual([REPO, REPO])
+    const { container } = render(<Header />)
+    expect(githubLinks(container).map((a) => a.href)).toEqual([REPO])
   })
 })

@@ -12,21 +12,20 @@ Clean-up tools for crypto wallets. Phase 1 is Solana. EVM is planned.
 - Withdraw and deactivate stake accounts.
 - Sell dust in batches through Jupiter.
 
-It works with one connected wallet, or with many wallets at once. Wallets can be view-only addresses or imported private keys.
+It works with one Solana wallet at a time, connected through its browser extension: Phantom, Backpack, Solflare or any other wallet that supports Wallet Standard. When you switch accounts in the extension, the page scans the new account.
 
 ## Security model
 
-This tool handles private keys. The claims below describe what the code in `src/` does.
+The claims below describe what the code in `src/` does.
 
-- **Keys stay in the browser.** Imported private keys live in memory only. Optionally, "Remember on this device" stores them in IndexedDB, encrypted with a password you choose (PBKDF2-SHA256, 600,000 iterations, 16-byte salt, then AES-GCM with a 256-bit key and a 12-byte IV). Signing happens in the browser.
-- **Mnemonic word lists are refused.** The import field only accepts private keys. Input that looks like a list of 12 or more words is rejected.
+- **The site never asks for or handles private keys.** The page has no field for a key, and it only knows the connected wallet's public key. The app simulates every transaction first; then your wallet extension shows its own preview, and you sign there.
 - **The server runs two allowlisted proxies and nothing else.**
   - `src/app/api/sol/rpc` accepts only these JSON-RPC methods: `getBalance`, `getAccountInfo`, `getMultipleAccounts`, `getTokenAccountsByOwner`, `getProgramAccounts`, `getLatestBlockhash`, `getBlockHeight`, `getEpochInfo`, `getSignatureStatuses`, `sendTransaction`, `simulateTransaction`, `getMinimumBalanceForRentExemption`, `getFeeForMessage`, `getRecentPrioritizationFees`, `getPriorityFeeEstimate`, `getAssetsByOwner`, `getAsset`, `getAssetBatch`. `getProgramAccounts` is allowed only for the stake program and only with a memcmp filter on a stake authority. One call per request: JSON-RPC batches are refused (400). The body is limited to 64 KiB (65,536 bytes). Only `jsonrpc`, `id`, `method` and `params` are forwarded, to the server-side `HELIUS_RPC_URL`.
   - `src/app/api/jup/[...path]` accepts only `GET swap/v2/order`, `POST swap/v2/execute`, `GET price/v3` and `GET tokens/v2/search`, and forwards them to `https://api.jup.ag/` with the server-side `x-api-key`. POST bodies are limited to 16 KiB (16,384 bytes). Responses are cached for 30 s (`price/v3`) or 1 h (`tokens/v2/search`) on success, and not at all otherwise.
   - Both proxies refuse a request whose `Sec-Fetch-Site` header is present and not `same-origin` (403), so another site cannot make its visitors' browsers spend the site's keys. A request without the header (curl, server-side tools) is allowed and left to the firewall. A POST must have `Content-Type: application/json` (else 415).
   - Upstream calls do not follow redirects (a 3xx answers 502) and time out after 20 s (504). Upstream bodies are streamed through, not buffered, and every answer is labelled `application/json`.
 - **Content Security Policy** (`src/config/security-headers.ts`). It mainly limits where the page can connect; it does not block inline scripts.
-  - `connect-src` is an allowlist: `'self'`, `https://api.jup.ag`, the custom RPC hosts listed under Limits, and `ws://localhost:*` (the Mobile Wallet Adapter's local connection to the wallet app on Android). `fetch`, XHR and WebSocket calls to any other host are blocked.
+  - `connect-src` is an allowlist: `'self'`, `https://api.jup.ag`, the custom RPC hosts listed under [Own RPC and Jupiter key](#own-rpc-and-jupiter-key), and `ws://localhost:*` (the Mobile Wallet Adapter's local connection to the wallet app on Android). `fetch`, XHR and WebSocket calls to any other host are blocked.
   - `script-src` is `'self' 'unsafe-inline'`: inline scripts are allowed (Next.js renders them without nonces). `'unsafe-eval'` is not allowed in production; it is added in development only.
   - `img-src` is `'self' data: blob: https:`, so an image can load from any https host (NFT images, which are off by default).
   - `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`; the page cannot be framed (`frame-ancestors 'none'`, `X-Frame-Options: DENY`), and `Referrer-Policy` is `no-referrer`.
@@ -45,14 +44,9 @@ This tool handles private keys. The claims below describe what the code in `src/
 
 Custom RPC URLs and a custom Jupiter API key set in Settings are stored in the browser's localStorage. With them, the browser calls those hosts directly instead of using the proxies.
 
-## Limits
+## Own RPC and Jupiter key
 
-With the shared site keys, multi-wallet mode supports up to 20 wallets. Above that:
-
-- Scan and cleanup need your own RPC URL.
-- Selling needs your own Jupiter API key.
-
-Both are set in Settings. A custom RPC URL must be on one of these hosts (the CSP only allows them): `*.helius-rpc.com`, `*.quiknode.pro`, `*.rpcpool.com`, `api.mainnet-beta.solana.com`, `*.g.alchemy.com`, `rpc.ankr.com`.
+The site's shared keys are enough for normal use. Heavy users can set their own RPC URL and Jupiter API key in Settings. A custom RPC URL must be on one of these hosts (the CSP only allows them): `*.helius-rpc.com`, `*.quiknode.pro`, `*.rpcpool.com`, `api.mainnet-beta.solana.com`, `*.g.alchemy.com`, `rpc.ankr.com`.
 
 ## Run locally
 
@@ -75,7 +69,7 @@ Copy `.env.example` to `.env.local` and fill in your own values.
 | --- | --- | --- |
 | `HELIUS_RPC_URL` | server | Helius RPC URL (including its API key) used by `/api/sol/rpc`. |
 | `JUPITER_API_KEY` | server | Jupiter API key used by `/api/jup/*`. |
-| `NEXT_PUBLIC_REPO_URL` | public | Source repository linked in the header and next to the private-key field. Only an `https://github.com/...` URL is used; when it is unset or anything else, no source link is shown. Inlined at build time. |
+| `NEXT_PUBLIC_REPO_URL` | public | Source repository linked in the header. Only an `https://github.com/...` URL is used; when it is unset or anything else, no source link is shown. Inlined at build time. |
 
 If `HELIUS_RPC_URL` or `JUPITER_API_KEY` is missing or invalid, both proxies answer 503.
 

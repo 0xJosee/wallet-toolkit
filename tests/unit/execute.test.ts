@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { BATCH_CONCURRENCY } from '@/config/constants'
 import { en } from '@/lib/i18n'
 import type { JupiterClient } from '@/solana/jupiter'
-import { keypairSigner, walletSigner, type SolSigner } from '@/solana/signer'
+import { walletSigner, type SolSigner } from '@/solana/signer'
 import { createStatusPoller, executePlans, selectRetryActions } from '@/solana/tx/execute'
 import type { Action, PlannedTx, SimResult, TxResult } from '@/solana/types'
 
@@ -20,6 +20,16 @@ const PLAN_BLOCKHASH = Keypair.generate().publicKey.toBase58()
 const FRESH_BLOCKHASH = Keypair.generate().publicKey.toBase58()
 const PROGRAM = Keypair.generate().publicKey
 const fast = { pollMs: 0, sleep: async () => {}, jupiterUnknownWindowMs: 10 }
+
+/** A wallet that signs with a key generated here, in place: other signatures on the transaction are kept. */
+const testWallet = (kp: Keypair): SolSigner =>
+  walletSigner({
+    publicKey: kp.publicKey,
+    signAllTransactions: async (txs) => {
+      for (const tx of txs) tx.sign([kp])
+      return txs
+    },
+  })
 
 function action(owner: PublicKey): Action {
   const target = Keypair.generate().publicKey.toBase58()
@@ -167,7 +177,7 @@ const noJup = () =>
   })
 
 function spySigner(kp: Keypair, log: string[], name: string): SolSigner & { signAll: ReturnType<typeof vi.fn> } {
-  const inner = keypairSigner(kp)
+  const inner = testWallet(kp)
   return {
     ...inner,
     signAll: vi.fn(async (txs: VersionedTransaction[]) => {
@@ -292,7 +302,7 @@ describe('executePlans — signing', () => {
     let max = 0
     const signers = new Map<string, SolSigner>(
       owners.map((kp) => {
-        const inner = keypairSigner(kp)
+        const inner = testWallet(kp)
         const signer: SolSigner = {
           ...inner,
           signAll: async (txs) => {
@@ -328,7 +338,7 @@ describe('executePlans — rpc', () => {
       status: (_s, n) => (n < 2 ? null : confirmed()),
     })
     const { updates, onUpdate } = collect()
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), onUpdate, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), onUpdate, fast)
     const sig = sigOf(sent[0])
     expect(r).toEqual({ planId: plan.id, status: 'confirmed', signature: sig })
     expect(updates).toEqual([
@@ -351,7 +361,7 @@ describe('executePlans — rpc', () => {
     const owner = Keypair.generate()
     const plan = makePlan({ owner })
     const { conn, getBlockHeight } = fakeConn({ status: () => null, height: (n) => (n < 3 ? 1_999 : 2_001) })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), () => {}, fast)
     expect(r.status).toBe('failed')
     expect(r.error).toBe('expired')
     expect(r.signature).toBeDefined()
@@ -369,7 +379,7 @@ describe('executePlans — rpc', () => {
         return 5_000
       },
     })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), () => {}, fast)
     expect(r.status).toBe('confirmed')
   })
 
@@ -377,7 +387,7 @@ describe('executePlans — rpc', () => {
     const owner = Keypair.generate()
     const plan = makePlan({ owner })
     const { conn } = fakeConn({ status: () => confirmed('confirmed', { InstructionError: [0, { Custom: 1 }] }) })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), () => {}, fast)
     expect(r.status).toBe('failed')
     expect(r.error).toBe(en['tx.err.insufficient'])
   })
@@ -399,7 +409,7 @@ describe('executePlans — rpc', () => {
       throw new Error('503')
     })
     const { updates, onUpdate } = collect()
-    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), onUpdate, fast)
+    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), onUpdate, fast)
     expect(r.status).toBe('confirmed')
     expect(statusesOf(updates, plan.id)).toEqual(['signing', 'sent', 'confirmed'])
   })
@@ -423,7 +433,7 @@ describe('executePlans — jupiter', () => {
     const jup = fakeJup(async () => ({ status: 'Success', signature: 'jupSig' }))
     const { conn, sendRawTransaction, getBlockHeight, getLatestBlockhash } = fakeConn({})
     const { updates, onUpdate } = collect()
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, onUpdate, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, onUpdate, fast)
     expect(r).toEqual({ planId: plan.id, status: 'confirmed', signature: 'jupSig' })
     expect(statusesOf(updates, plan.id)).toEqual(['signing', 'sent', 'confirmed'])
     const [b64, requestId] = jup.execute.mock.calls[0]
@@ -443,7 +453,7 @@ describe('executePlans — jupiter', () => {
     plan.tx.signatures[0] = preSigned
     const jup = fakeJup(async () => ({ status: 'Success', signature: 'jupSig' }))
     const { conn } = fakeConn({})
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, fast)
     expect(r.status).toBe('confirmed')
     const signed = VersionedTransaction.deserialize(Buffer.from(jup.execute.mock.calls[0][0], 'base64'))
     expect(Uint8Array.from(signed.signatures[0])).toEqual(preSigned)
@@ -456,7 +466,7 @@ describe('executePlans — jupiter', () => {
     const plan = makePlan({ owner, via: 'jupiter' })
     const jup = fakeJup(async () => ({ status: 'Failed', error: 'Slippage tolerance exceeded' }))
     const { conn } = fakeConn({})
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, fast)
     expect(r.status).toBe('failed')
     expect(r.error).toBe('Slippage tolerance exceeded')
     expect(jup.execute).toHaveBeenCalledTimes(1)
@@ -469,7 +479,7 @@ describe('executePlans — jupiter', () => {
       throw new Error('Jupiter HTTP 502')
     })
     const { conn, sendRawTransaction } = fakeConn({ status: (_s, n) => (n < 2 ? null : confirmed()) })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, {
       pollMs: 2_000,
       sleep: async () => {},
       jupiterUnknownWindowMs: 30_000,
@@ -488,7 +498,7 @@ describe('executePlans — jupiter', () => {
     })
     const { conn, getSignatureStatuses, sendRawTransaction } = fakeConn({ status: () => null })
     const sleeps: number[] = []
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, {
       pollMs: 2_000,
       sleep: async (ms) => {
         sleeps.push(ms)
@@ -510,7 +520,7 @@ describe('executePlans — jupiter', () => {
       throw new Error('fetch failed')
     })
     const { conn, getSignatureStatuses } = fakeConn({ status: () => confirmed() })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, fast)
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, fast)
     expect(r).toEqual({ planId: plan.id, status: 'failed', error: 'outcome_unknown' })
     expect(getSignatureStatuses).not.toHaveBeenCalled()
   })
@@ -545,7 +555,7 @@ describe('executePlans — verifying what was signed', () => {
     const plan = makePlan({ owner, feePayer: sponsor })
     const mutatingSponsor: SolSigner = {
       address: sponsor.publicKey.toBase58(),
-      kind: 'keypair',
+      kind: 'wallet',
       signAll: async (txs) =>
         txs.map((tx) => {
           const decompiled = TransactionMessage.decompile(tx.message)
@@ -562,7 +572,7 @@ describe('executePlans — verifying what was signed', () => {
       conn,
       [plan],
       new Map([
-        [plan.owner, keypairSigner(owner)],
+        [plan.owner, testWallet(owner)],
         [plan.feePayer, mutatingSponsor],
       ]),
       noJup(),
@@ -615,8 +625,8 @@ describe('executePlans — verifying what was signed', () => {
       conn,
       [plan],
       new Map([
-        [plan.owner, keypairSigner(owner)],
-        [plan.feePayer, keypairSigner(sponsor)],
+        [plan.owner, testWallet(owner)],
+        [plan.feePayer, testWallet(sponsor)],
       ]),
       noJup(),
       () => {},
@@ -635,7 +645,7 @@ describe('executePlans — one prompt at a time per signer', () => {
       ...owners.map((owner) => makePlan({ owner, feePayer: sponsor })),
       makePlan({ owner: sponsor }),
     ]
-    const inner = keypairSigner(sponsor)
+    const inner = testWallet(sponsor)
     let inFlight = false
     let calls = 0
     const strictSponsor: SolSigner = {
@@ -651,7 +661,7 @@ describe('executePlans — one prompt at a time per signer', () => {
       },
     }
     const signers = new Map<string, SolSigner>([
-      ...owners.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)] as [string, SolSigner]),
+      ...owners.map((kp) => [kp.publicKey.toBase58(), testWallet(kp)] as [string, SolSigner]),
       [sponsor.publicKey.toBase58(), strictSponsor],
     ])
     const { conn } = fakeConn({ status: () => confirmed() })
@@ -681,7 +691,7 @@ describe('executePlans — time bounds', () => {
   it('discards a signature that arrives after the timeout', async () => {
     const owner = Keypair.generate()
     const plan = makePlan({ owner })
-    const inner = keypairSigner(owner)
+    const inner = testWallet(owner)
     const late: SolSigner = {
       ...inner,
       signAll: async (txs) => {
@@ -706,7 +716,7 @@ describe('executePlans — time bounds', () => {
     const plans = owners.map((owner) => makePlan({ owner, feePayer: sponsor }))
     const hungSponsor = { address: sponsor.publicKey.toBase58(), kind: 'wallet' as const, signAll: vi.fn(() => never<VersionedTransaction[]>()) }
     const signers = new Map<string, SolSigner>([
-      ...owners.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)] as [string, SolSigner]),
+      ...owners.map((kp) => [kp.publicKey.toBase58(), testWallet(kp)] as [string, SolSigner]),
       [sponsor.publicKey.toBase58(), hungSponsor],
     ])
     const { conn } = fakeConn({ status: () => confirmed() })
@@ -720,7 +730,7 @@ describe('executePlans — time bounds', () => {
     const plan = makePlan({ owner, via: 'jupiter' })
     const jup = fakeJup(() => never())
     const { conn } = fakeConn({ status: (_s, n) => (n < 1 ? null : confirmed()) })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, {
       ...fast,
       executeTimeoutMs: 20,
     })
@@ -733,7 +743,7 @@ describe('executePlans — time bounds', () => {
     const plan = makePlan({ owner, via: 'jupiter' })
     const jup = fakeJup(() => never())
     const { conn, sendRawTransaction } = fakeConn({ status: () => null })
-    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), jup, () => {}, {
+    const [r] = await executePlans(conn, [plan], new Map([[plan.owner, testWallet(owner)]]), jup, () => {}, {
       ...fast,
       executeTimeoutMs: 20,
     })
@@ -748,7 +758,7 @@ describe('executePlans — time bounds', () => {
     f.sendRawTransaction.mockImplementationOnce(() => never())
     f.getSignatureStatuses.mockImplementationOnce(() => never())
     f.getBlockHeight.mockImplementationOnce(() => never())
-    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, {
+    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), () => {}, {
       ...fast,
       rpcTimeoutMs: 20,
     })
@@ -760,7 +770,7 @@ describe('executePlans — time bounds', () => {
     const plan = makePlan({ owner })
     const f = fakeConn({})
     f.getLatestBlockhash.mockImplementationOnce(() => never())
-    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, keypairSigner(owner)]]), noJup(), () => {}, {
+    const [r] = await executePlans(f.conn, [plan], new Map([[plan.owner, testWallet(owner)]]), noJup(), () => {}, {
       ...fast,
       rpcTimeoutMs: 20,
     })
@@ -783,7 +793,7 @@ describe('executePlans — shared status polling', () => {
     }
     return { counter, sleep }
   }
-  const signersOf = (kps: Keypair[]) => new Map<string, SolSigner>(kps.map((kp) => [kp.publicKey.toBase58(), keypairSigner(kp)]))
+  const signersOf = (kps: Keypair[]) => new Map<string, SolSigner>(kps.map((kp) => [kp.publicKey.toBase58(), testWallet(kp)]))
 
   it('asks for every in-flight signature in one getSignatureStatuses call per tick, not one per plan', async () => {
     const owners = Array.from({ length: BATCH_CONCURRENCY }, () => Keypair.generate())
@@ -871,21 +881,6 @@ describe('signers', () => {
         ],
       }).compileToV0Message(),
     )
-
-  it('keypairSigner partially signs and keeps other signatures', async () => {
-    const a = Keypair.generate()
-    const b = Keypair.generate()
-    const tx = twoSignerTx(a, b)
-    const sa = keypairSigner(a)
-    expect(sa).toMatchObject({ address: a.publicKey.toBase58(), kind: 'keypair' })
-    expect(JSON.stringify(sa)).not.toContain(bs58.encode(a.secretKey))
-    const [afterA] = await sa.signAll([tx])
-    const aSig = Uint8Array.from(afterA.signatures[1])
-    expect(afterA.signatures[0].every((x) => x === 0)).toBe(true)
-    const [afterB] = await keypairSigner(b).signAll([afterA])
-    expect(afterB.signatures[0].some((x) => x !== 0)).toBe(true)
-    expect(Uint8Array.from(afterB.signatures[1])).toEqual(aSig)
-  })
 
   it('walletSigner prefers signAllTransactions', async () => {
     const kp = Keypair.generate()

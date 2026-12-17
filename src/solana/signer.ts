@@ -1,23 +1,11 @@
-import type { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js'
+import type { PublicKey, VersionedTransaction } from '@solana/web3.js'
 
-/** One interface for imported keys and connected wallets; the operations never see a key. */
+/** The connected wallet as the operations see it: an address that signs in the wallet, never a key. */
 export interface SolSigner {
   address: string
-  kind: 'wallet' | 'keypair'
+  kind: 'wallet'
   /** Returns the signed transactions in input order. */
   signAll(txs: VersionedTransaction[]): Promise<VersionedTransaction[]>
-}
-
-/** Partial signing: other signers' signatures already on the transaction are kept. */
-export function keypairSigner(kp: Keypair): SolSigner {
-  return {
-    address: kp.publicKey.toBase58(),
-    kind: 'keypair',
-    async signAll(txs) {
-      for (const tx of txs) tx.sign([kp])
-      return txs
-    },
-  }
 }
 
 export interface WalletLike {

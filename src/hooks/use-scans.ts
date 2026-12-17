@@ -2,7 +2,7 @@ import { useCallback } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { BATCH_CONCURRENCY } from '@/config/constants'
 import { runBatch } from '@/lib/batch'
-import { requiresOwnKeys, type Settings } from '@/lib/settings'
+import type { Settings } from '@/lib/settings'
 import { makeConnection } from '@/solana/connection'
 import { createJupiterClient } from '@/solana/jupiter'
 import { enrichScans } from '@/solana/scan/enrich'
@@ -50,8 +50,8 @@ const NO_CLASSIFIED = new Map<string, ClassifiedToken[]>()
 const NO_ERRORS = new Map<string, string>()
 
 /**
- * Scans on demand only (`refetch`). The query key holds the addresses and nothing else:
- * no settings, keypairs or other secrets.
+ * Scans on demand only (`refetch`). The query key holds the addresses and nothing else, so each
+ * address keeps its own scan.
  */
 export function useScans(addresses: string[]): {
   scans: Map<string, WalletScan>
@@ -62,7 +62,6 @@ export function useScans(addresses: string[]): {
   globalError: string | null
   refetch(): void
 } {
-  const blocked = useSettings((s) => requiresOwnKeys(addresses.length, s.settings).rpc)
   const query = useQuery({
     queryKey: ['scans', ...addresses],
     queryFn: () => scanAddresses(addresses, useSettings.getState().settings, window.location.origin),
@@ -70,7 +69,7 @@ export function useScans(addresses: string[]): {
     retry: false,
   })
   const { refetch: run } = query
-  const canScan = !blocked && addresses.length > 0
+  const canScan = addresses.length > 0
 
   const refetch = useCallback(() => {
     if (canScan) void run()

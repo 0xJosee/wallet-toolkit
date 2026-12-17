@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_SETTINGS, isAllowedCustomRpc, requiresOwnKeys } from '@/lib/settings'
+import { isAllowedCustomRpc } from '@/lib/settings'
 
 describe('isAllowedCustomRpc', () => {
   it('allows https subdomain of wildcard host', () => {
@@ -20,25 +20,5 @@ describe('isAllowedCustomRpc', () => {
   })
   it('rejects invalid urls', () => {
     expect(isAllowedCustomRpc('not a url')).toBe(false)
-  })
-})
-
-describe('requiresOwnKeys', () => {
-  it('shared keys up to 20 wallets', () => {
-    expect(requiresOwnKeys(20, DEFAULT_SETTINGS)).toEqual({ rpc: false, jupiter: false })
-  })
-  it('own keys above 20 wallets', () => {
-    expect(requiresOwnKeys(21, DEFAULT_SETTINGS)).toEqual({ rpc: true, jupiter: true })
-  })
-  it('custom rpc satisfies rpc', () => {
-    expect(
-      requiresOwnKeys(21, { ...DEFAULT_SETTINGS, customSolRpc: 'https://x.helius-rpc.com' }),
-    ).toEqual({ rpc: false, jupiter: true })
-  })
-  it('jupiter key satisfies jupiter', () => {
-    expect(requiresOwnKeys(21, { ...DEFAULT_SETTINGS, jupiterApiKey: 'k' })).toEqual({
-      rpc: true,
-      jupiter: false,
-    })
   })
 })

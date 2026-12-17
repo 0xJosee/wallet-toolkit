@@ -1,10 +1,9 @@
 'use client'
 
-import { Suspense, use, useCallback, useMemo, useState } from 'react'
+import { Suspense, use, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { browser } from 'react-dom'
 import { useWallet } from '@solana/wallet-adapter-react'
 import { PreviewDialog } from '@/components/run/preview-dialog'
-import { openSettings } from '@/components/settings/settings-dialog'
 import { Summary } from '@/components/summary/summary'
 import { CleanupTool } from '@/components/tools/cleanup-tool'
 import { NftTool } from '@/components/tools/nft-tool'
@@ -13,13 +12,9 @@ import { StakeTool } from '@/components/tools/stake-tool'
 import { Button } from '@/components/ui/button'
 import { Tabs } from '@/components/ui/tabs'
 import { ConnectedPanel } from '@/components/wallets/connected-panel'
-import { ModeSwitch, type WalletMode } from '@/components/wallets/mode-switch'
-import { MultiPanel } from '@/components/wallets/multi-panel'
-import { MAX_SHARED_WALLETS } from '@/config/constants'
 import { useRun } from '@/hooks/use-run'
 import { useScans } from '@/hooks/use-scans'
 import { t } from '@/lib/i18n'
-import { requiresOwnKeys } from '@/lib/settings'
 import { makeConnection } from '@/solana/connection'
 import { createJupiterClient } from '@/solana/jupiter'
 import type { SellRequest } from '@/solana/ops/sell'
@@ -27,7 +22,6 @@ import type { ClassifiedToken, WalletScan } from '@/solana/scan/types'
 import { walletSigner, type SolSigner } from '@/solana/signer'
 import type { Action } from '@/solana/types'
 import { useSettings } from '@/state/settings'
-import { useWallets } from '@/state/wallets'
 
 /**
  * The connected wallet as a signer: one object per connected key (and adapter), because the
@@ -49,7 +43,6 @@ function Tools({
   classified,
   dustUsd,
   busy,
-  sellBlocked,
   onReview,
   onReviewSells,
 }: {
@@ -59,7 +52,6 @@ function Tools({
   classified: Map<string, ClassifiedToken[]>
   dustUsd: number
   busy: boolean
-  sellBlocked: boolean
   onReview: (actionsByOwner: Map<string, Action[]>) => void
   onReviewSells: (reqs: SellRequest[], outputMint: string) => void
 }) {
@@ -87,7 +79,7 @@ function Tools({
         <CleanupTool key={stamp} classified={classified} dustUsd={dustUsd} busy={busy} onReview={onReview} />
       </div>
       <div role="tabpanel" hidden={tool !== 'sell'}>
-        <SellTool key={stamp} classified={classified} busy={busy} blocked={sellBlocked} onReview={onReviewSells} />
+        <SellTool key={stamp} classified={classified} busy={busy} onReview={onReviewSells} />
       </div>
       <div role="tabpanel" hidden={tool !== 'nfts'}>
         <NftTool
@@ -111,44 +103,32 @@ const scanStamp = (scans: Map<string, WalletScan>) =>
   [...scans.values()].reduce((latest, s) => Math.max(latest, s.scannedAt), 0)
 
 function Workspace() {
-  // Wallets, saved settings and the wallet button exist only in the browser.
+  // The wallet, saved settings and the wallet button exist only in the browser.
   use(browser('The wallet workspace depends on browser-only state.'))
 
-  const [mode, setMode] = useState<WalletMode>('connected')
   const { publicKey } = useWallet()
-  const entries = useWallets((s) => s.entries)
   const connected = publicKey?.toBase58() ?? null
-  const addresses = useMemo(
-    () =>
-      mode === 'connected'
-        ? connected
-          ? [connected]
-          : []
-        : entries.filter((e) => e.chain === 'solana').map((e) => e.address),
-    [mode, connected, entries],
-  )
+  const addresses = useMemo(() => (connected ? [connected] : []), [connected])
   const settings = useSettings((s) => s.settings)
-  const needsOwnRpc = requiresOwnKeys(addresses.length, settings).rpc
-  const needsOwnJupiter = requiresOwnKeys(addresses.length, settings).jupiter
   const { scans, classified, errors, globalError, isLoading, refetch } = useScans(addresses)
 
-  const keySigner = useWallets((s) => s.signerFor)
-  const feeSponsor = useWallets((s) => s.feeSponsor)
+  // Switching account in the wallet scans the new address; each address keeps its own scan.
+  const lastAddress = useRef(connected)
+  useEffect(() => {
+    const previous = lastAddress.current
+    lastAddress.current = connected
+    if (previous !== null && connected !== null && previous !== connected) refetch()
+  }, [connected, refetch])
+
   const connectedSigner = useConnectedSigner()
-  // Connected mode signs with the wallet only; many-wallets mode prefers an imported key and falls
-  // back to the connected wallet for its own address. Anything else is view-only.
+  // Only the connected wallet signs, and only for its own address. Plans of an address it no longer
+  // has (disconnected or switched account during a review) have no signer and are skipped.
   const signerFor = useCallback(
-    (address: string): SolSigner | null => {
-      const wallet = connectedSigner?.address === address ? connectedSigner : null
-      return mode === 'connected' ? wallet : (keySigner(address) ?? wallet)
-    },
-    [mode, connectedSigner, keySigner],
+    (address: string): SolSigner | null => (connectedSigner?.address === address ? connectedSigner : null),
+    [connectedSigner],
   )
-  // The fee sponsor is a many-wallets setting; it pays only when it can sign.
-  const feePayerFor = useCallback(
-    (owner: string) => (mode === 'many' && feeSponsor !== null && signerFor(feeSponsor) ? feeSponsor : owner),
-    [mode, feeSponsor, signerFor],
-  )
+  // Each wallet pays its own fees.
+  const feePayerFor = useCallback((owner: string) => owner, [])
   const origin = window.location.origin
   const conn = useMemo(() => makeConnection(settings, origin), [settings, origin])
   const jup = useMemo(() => createJupiterClient(settings, origin), [settings, origin])
@@ -169,35 +149,19 @@ function Workspace() {
 
   return (
     <div className="mt-12 space-y-8">
-      <ModeSwitch mode={mode} onModeChange={setMode} />
+      <ConnectedPanel
+        scanError={connected ? errors.get(connected) : undefined}
+        nftsUnavailable={connected ? scans.get(connected)?.dasAvailable === false : false}
+      />
 
-      {mode === 'connected' ? (
-        <ConnectedPanel
-          scanError={connected ? errors.get(connected) : undefined}
-          nftsUnavailable={connected ? scans.get(connected)?.dasAvailable === false : false}
-        />
-      ) : (
-        <MultiPanel scans={scans} errors={errors} />
-      )}
-
-      {needsOwnRpc ? (
-        <div
-          role="status"
-          data-testid="own-keys-banner"
-          className="border-brand/50 bg-brand-soft flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-md border px-4 py-3 text-sm"
-        >
-          <span>{t('scan.ownRpc', { max: MAX_SHARED_WALLETS })}</span>
-          <Button variant="link" onClick={openSettings}>
-            {t('scan.ownRpcLink')}
+      {connected ? (
+        <>
+          <Button variant="primary" onClick={refetch} disabled={isLoading}>
+            {isLoading ? t('scan.busy') : t('scan.button')}
           </Button>
-        </div>
+          <Summary scans={scans} classified={classified} errors={errors} globalError={globalError} />
+        </>
       ) : null}
-
-      <Button variant="primary" onClick={refetch} disabled={addresses.length === 0 || needsOwnRpc || isLoading}>
-        {isLoading ? t('scan.busy') : t('scan.button')}
-      </Button>
-
-      <Summary scans={scans} classified={classified} errors={errors} globalError={globalError} />
 
       {hidden && (run.phase === 'running' || run.phase === 'done') ? (
         <div role="status" className="flex flex-wrap items-baseline gap-x-3 text-sm">
@@ -215,7 +179,6 @@ function Workspace() {
           classified={classified}
           dustUsd={settings.dustUsd}
           busy={busy}
-          sellBlocked={needsOwnJupiter}
           onReview={review}
           onReviewSells={reviewSells}
         />

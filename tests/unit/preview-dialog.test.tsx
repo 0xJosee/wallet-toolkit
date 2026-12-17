@@ -11,7 +11,7 @@ import type { SolSigner } from '@/solana/signer'
 import type { Action, PlannedTx } from '@/solana/types'
 
 const OWNER = Keypair.generate().publicKey.toBase58()
-const signer: SolSigner = { address: OWNER, kind: 'keypair', signAll: vi.fn() }
+const signer: SolSigner = { address: OWNER, kind: 'wallet', signAll: vi.fn() }
 const canSign = (a: string) => (a === OWNER ? signer : null)
 
 beforeAll(() => {
@@ -168,26 +168,26 @@ describe('PreviewDialog Sign & send', () => {
     expect(signButton().disabled).toBe(false)
   })
 
-  it('is disabled with the View-only text when an owner has no signer', () => {
+  it('is disabled with the not-connected text when an owner has no signer', () => {
     show(runApi({ plans: [plan()] }), () => null)
     expect(signButton().disabled).toBe(true)
-    expect(signButton().textContent).toBe(en['preview.viewOnly'])
+    expect(signButton().textContent).toBe(en['preview.notConnected'])
   })
 
-  it('goes ahead for the wallets that can sign and marks the view-only ones as skipped', () => {
-    const VIEW = Keypair.generate().publicKey.toBase58()
+  it('goes ahead for the wallet that can sign and marks the others as skipped', () => {
+    const OTHER = Keypair.generate().publicKey.toBase58()
     const keyed = plan()
-    const viewOnly = plan({ owner: VIEW, feePayer: VIEW, actions: [action({ owner: VIEW })] })
-    const run = runApi({ plans: [keyed, viewOnly] })
+    const unsignable = plan({ owner: OTHER, feePayer: OTHER, actions: [action({ owner: OTHER })] })
+    const run = runApi({ plans: [keyed, unsignable] })
     show(run)
 
     expect(signButton().disabled).toBe(false)
     expect(signButton().textContent).toBe(en['preview.sign'])
-    expect(screen.getByTestId(`preview-wallet-${VIEW}`).textContent).toContain(en['preview.viewOnly'])
-    expect(screen.getByTestId(`plan-${viewOnly.id}`).textContent).toContain(
-      `${en['preview.notSent']}: ${en['preview.viewOnly']}`,
+    expect(screen.getByTestId(`preview-wallet-${OTHER}`).textContent).toContain(en['preview.notConnected'])
+    expect(screen.getByTestId(`plan-${unsignable.id}`).textContent).toContain(
+      `${en['preview.notSent']}: ${en['preview.notConnected']}`,
     )
-    expect(screen.getByTestId(`preview-wallet-${OWNER}`).textContent).not.toContain(en['preview.viewOnly'])
+    expect(screen.getByTestId(`preview-wallet-${OWNER}`).textContent).not.toContain(en['preview.notConnected'])
     expect(screen.getByTestId(`plan-${keyed.id}`).textContent).not.toContain(en['preview.notSent'])
     // Totals cover what this click sends: the keyed wallet only.
     expect(screen.getByTestId('preview-total-reclaim').textContent).toBe('0.00203928 SOL')

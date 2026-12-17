@@ -120,7 +120,7 @@ function deferred<T>() {
 }
 
 let clock = 0
-const signer = (address: string): SolSigner => ({ address, kind: 'keypair', signAll: vi.fn() })
+const signer = (address: string): SolSigner => ({ address, kind: 'wallet', signAll: vi.fn() })
 let signers: Map<string, SolSigner>
 let deps: RunDeps
 

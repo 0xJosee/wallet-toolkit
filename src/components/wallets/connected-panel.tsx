@@ -15,7 +15,7 @@ const BUTTON_STYLE: React.CSSProperties = {
   borderRadius: '6px',
 }
 
-/** Wallet-adapter connection; the connected address is scanned like any other. */
+/** The one wallet the site works with, connected through its browser extension (Wallet Standard). */
 export function ConnectedPanel({ scanError, nftsUnavailable }: { scanError?: string; nftsUnavailable?: boolean }) {
   const { publicKey, connecting } = useWallet()
   const address = publicKey?.toBase58()
@@ -40,9 +40,11 @@ export function ConnectedPanel({ scanError, nftsUnavailable }: { scanError?: str
           <span className="text-ink-muted">{t('connected.address')}: </span>
           {address}
         </p>
-      ) : null}
-      {scanError ? <p className="text-brand text-sm">{t('wallets.scanFailed')}</p> : null}
-      {nftsUnavailable ? <p className="text-brand text-sm">{t('wallets.nftsUnavailable')}</p> : null}
+      ) : (
+        <p className="text-ink-muted text-sm">{t('connected.noKeys')}</p>
+      )}
+      {scanError ? <p className="text-brand text-sm">{t('connected.scanFailed')}</p> : null}
+      {nftsUnavailable ? <p className="text-brand text-sm">{t('connected.nftsUnavailable')}</p> : null}
     </section>
   )
 }

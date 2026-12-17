@@ -13,8 +13,7 @@ import { useSettings } from '@/state/settings'
 
 const useSettingsDialog = create<{ open: boolean }>(() => ({ open: false }))
 
-/** Opens the settings dialog from anywhere, e.g. a banner that asks for an own RPC. */
-export const openSettings = () => useSettingsDialog.setState({ open: true })
+const openSettings = () => useSettingsDialog.setState({ open: true })
 const closeSettings = () => useSettingsDialog.setState({ open: false })
 
 const LEVELS: Settings['priorityLevel'][] = ['Low', 'Medium', 'High']

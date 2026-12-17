@@ -3,11 +3,9 @@
 import { useId, useMemo, useState } from 'react'
 import { getAssociatedTokenAddressSync, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from '@solana/spl-token'
 import { PublicKey } from '@solana/web3.js'
-import { openSettings } from '@/components/settings/settings-dialog'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { MAX_SHARED_WALLETS, USDC_MINT, WSOL_MINT } from '@/config/constants'
+import { USDC_MINT, WSOL_MINT } from '@/config/constants'
 import { formatUsd, shortAddr } from '@/lib/format'
 import { t } from '@/lib/i18n'
 import type { SellRequest } from '@/solana/ops/sell'
@@ -58,13 +56,10 @@ const td = 'px-3 py-2 align-top'
 export function SellTool({
   classified,
   busy,
-  blocked,
   onReview,
 }: {
   classified: Map<string, ClassifiedToken[]>
   busy: boolean
-  /** More wallets than the shared Jupiter key allows: an own key is required. */
-  blocked: boolean
   onReview: (reqs: SellRequest[], outputMint: string) => void
 }) {
   const wallets = useMemo(
@@ -108,19 +103,6 @@ export function SellTool({
   return (
     <div className="space-y-5">
       <p className="text-ink-muted max-w-[70ch] text-sm">{t('sell.intro')}</p>
-      {blocked ? (
-        <div
-          role="status"
-          data-testid="sell-own-key-banner"
-          className="border-brand/50 bg-brand-soft flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-md border px-4 py-3 text-sm"
-        >
-          <span>{t('sell.ownKey', { max: MAX_SHARED_WALLETS })}</span>
-          <Button variant="link" onClick={openSettings}>
-            {t('sell.ownKeyLink')}
-          </Button>
-        </div>
-      ) : null}
-
       <fieldset className="flex flex-wrap items-center gap-4">
         <legend className="text-ink-muted float-left mr-2 font-mono text-[12px]">{t('sell.output')}</legend>
         {(Object.keys(OUTPUTS) as Output[]).map((o) => (
@@ -198,7 +180,7 @@ export function SellTool({
 
       <ReviewBar
         count={chosen.length}
-        disabled={busy || blocked || chosen.length === 0}
+        disabled={busy || chosen.length === 0}
         onReview={() => onReview(requests(), outputMint)}
       >
         {chosen.length > 0 ? (

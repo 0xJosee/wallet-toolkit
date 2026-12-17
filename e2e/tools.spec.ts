@@ -1,7 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
-import { Keypair } from '@solana/web3.js'
-import bs58 from 'bs58'
-import { addr, fixtureAccount, mockApis, NFT_IMAGE, OWNER, type MockOptions } from './fixtures/rpc-mock'
+import { connectWallet, installWallet, newAddress, switchAccount } from './fixtures/fake-wallet'
+import { addr, fixtureAccount, mockApis, NFT_IMAGE, type MockOptions } from './fixtures/rpc-mock'
 
 // Execution is unit-tested only: these tests stop at the preview and never press Sign & send.
 
@@ -10,41 +9,20 @@ const reviewButton = (page: Page) => page.getByRole('main').getByRole('button', 
 const preview = (page: Page) => page.getByRole('dialog', { name: 'Review' })
 const signButton = (page: Page) => preview(page).getByTestId('sign-and-send')
 
-async function openMany(page: Page) {
+/** The fake wallet connected with a fresh address that holds the fixture accounts, scanned. */
+async function scanConnectedWallet(page: Page, opts: MockOptions = {}, wallet: { late?: boolean } = {}): Promise<string> {
+  const owner = newAddress()
+  await mockApis(page, { ...opts, owner })
+  await installWallet(page, owner, wallet)
   await page.goto('/')
-  await page.getByRole('tab', { name: 'Many wallets' }).click()
-}
-
-async function addAddresses(page: Page, text: string) {
-  await page.getByLabel('Addresses (view only)').fill(text)
-  await page.getByRole('button', { name: 'Add addresses' }).click()
-}
-
-async function scan(page: Page) {
+  await connectWallet(page, owner)
   await scanButton(page).click()
   await expect(page.getByTestId('summary-reclaim')).toHaveText(/SOL/)
-}
-
-/** A wallet with a key generated here (never a real one) holding the fixture accounts, scanned. */
-async function scanKeyedWallet(page: Page, opts: MockOptions = {}): Promise<string> {
-  const kp = Keypair.generate()
-  const owner = kp.publicKey.toBase58()
-  await mockApis(page, { ...opts, owner })
-  await openMany(page)
-  await page.getByLabel('Private keys (stay in this browser)').fill(bs58.encode(kp.secretKey))
-  await page.getByRole('button', { name: 'Import keys' }).click()
-  await expect(page.getByTestId(`wallet-${owner}`)).toContainText('sign')
-  await scan(page)
   return owner
 }
 
-async function openSettings(page: Page) {
-  await page.getByRole('banner').getByRole('button', { name: 'settings', exact: true }).click()
-  await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible()
-}
-
 test('cleanup review shows the burn in red, the SOL returned and an enabled Sign & send', async ({ page }) => {
-  const owner = await scanKeyedWallet(page)
+  const owner = await scanConnectedWallet(page)
   await expect(page.getByRole('tab', { name: 'Cleanup' })).toHaveAttribute('aria-selected', 'true')
   await reviewButton(page).click()
 
@@ -63,7 +41,7 @@ test('cleanup review shows the burn in red, the SOL returned and an enabled Sign
 })
 
 test('burning a valuable token needs BURN typed exactly', async ({ page }) => {
-  const owner = await scanKeyedWallet(page)
+  const owner = await scanConnectedWallet(page)
   const row = page.getByTestId(`token-${fixtureAccount(owner, 'valuable')}`)
   const burnBox = row.getByRole('checkbox', { name: /^Burn / })
   await expect(burnBox).not.toBeChecked()
@@ -79,20 +57,21 @@ test('burning a valuable token needs BURN typed exactly', async ({ page }) => {
   await expect(signButton(page)).toBeEnabled()
 })
 
-test('a view-only wallet cannot be signed for', async ({ page }) => {
-  await mockApis(page)
-  await openMany(page)
-  await addAddresses(page, OWNER)
-  await scan(page)
+test('an open review cannot be signed once the wallet switches to another account', async ({ page }) => {
+  const owner = await scanConnectedWallet(page, {}, { late: true })
   await reviewButton(page).click()
+  await expect(signButton(page)).toBeEnabled()
 
-  await expect(preview(page)).toBeVisible()
+  await switchAccount(page, newAddress())
+  await expect(preview(page).getByTestId(`preview-wallet-${owner}`)).toContainText(
+    'Wallet not connected — connect it to sign.',
+  )
   await expect(signButton(page)).toBeDisabled()
-  await expect(signButton(page)).toHaveText('View-only — import the key or connect the wallet')
+  await expect(signButton(page)).toHaveText('Wallet not connected — connect it to sign.')
 })
 
 test('a failed simulation is explained in plain words and the transaction is not sent', async ({ page }) => {
-  const owner = await scanKeyedWallet(page, { simErr: { InsufficientFundsForRent: { account_index: 0 } } })
+  const owner = await scanConnectedWallet(page, { simErr: { InsufficientFundsForRent: { account_index: 0 } } })
   await reviewButton(page).click()
 
   const wallet = preview(page).getByTestId(`preview-wallet-${owner}`)
@@ -105,46 +84,17 @@ test('a failed simulation is explained in plain words and the transaction is not
 })
 
 test('a wallet with no SOL for fees is blocked with a hint', async ({ page }) => {
-  const owner = await scanKeyedWallet(page, { balance: 0 })
+  const owner = await scanConnectedWallet(page, { balance: 0 })
   await reviewButton(page).click()
 
   const wallet = preview(page).getByTestId(`preview-wallet-${owner}`)
   await expect(wallet).toContainText(/needs SOL for fees/i)
-  await expect(wallet).toContainText(/fee sponsor/i)
+  await expect(wallet).not.toContainText(/sponsor/i)
   await expect(signButton(page)).toBeDisabled()
 })
 
-test('more than 20 wallets need an own Jupiter key to sell', async ({ page }) => {
-  test.setTimeout(120_000)
-  const rpcUrl = 'https://mainnet.helius-rpc.com/?api-key=e2e-test'
-  await mockApis(page, { rpcUrl })
-  await openMany(page)
-  await openSettings(page)
-  await page.getByLabel('Custom Solana RPC').fill(rpcUrl)
-  await page.getByRole('button', { name: 'Save' }).click()
-  const others = Array.from({ length: 20 }, (_, i) => addr(100 + i))
-  await addAddresses(page, [OWNER, ...others].join('\n'))
-  await expect(page.getByTestId('own-keys-banner')).toBeHidden()
-  await scanButton(page).click()
-  await expect(page.getByTestId('summary-reclaim')).toHaveText(/SOL/, { timeout: 90_000 })
-
-  await page.getByRole('tab', { name: 'Sell' }).click()
-  const banner = page.getByTestId('sell-own-key-banner')
-  await expect(banner).toBeVisible()
-  await expect(banner.getByRole('button', { name: 'Open settings' })).toBeVisible()
-  // The dust token is selected, so only the missing key keeps Review disabled.
-  await expect(page.getByTestId(`sell-${fixtureAccount(OWNER, 'dust')}`).getByRole('checkbox')).toBeChecked()
-  await expect(reviewButton(page)).toBeDisabled()
-
-  await banner.getByRole('button', { name: 'Open settings' }).click()
-  await page.getByLabel('Jupiter API key').fill('e2e-test-key')
-  await page.getByRole('button', { name: 'Save' }).click()
-  await expect(banner).toBeHidden()
-  await expect(reviewButton(page)).toBeEnabled()
-})
-
 test('spam NFT candidates are selected on request and burned without typing BURN', async ({ page }) => {
-  const owner = await scanKeyedWallet(page)
+  const owner = await scanConnectedWallet(page)
   await page.getByRole('tab', { name: 'NFTs' }).click()
   const card = page.getByTestId(`nft-${addr(15)}`)
   await expect(card).toContainText('Free Mint #1')
@@ -167,10 +117,7 @@ test('NFT images are not loaded until the user turns them on', async ({ page }) 
   page.on('request', (req) => {
     if (req.url() === NFT_IMAGE) imageRequests.push(req.url())
   })
-  await mockApis(page)
-  await openMany(page)
-  await addAddresses(page, OWNER)
-  await scan(page)
+  await scanConnectedWallet(page)
   await page.getByRole('tab', { name: 'NFTs' }).click()
 
   const card = page.getByTestId(`nft-${addr(15)}`)

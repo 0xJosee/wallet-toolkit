@@ -29,7 +29,7 @@ export interface RunDeps {
   settings: Settings
   /** Signer for an address, or null when it is view-only. Must return the same object for the same address. */
   signerFor(address: string): SolSigner | null
-  /** Fee payer for the rpc transactions of `owner` (a fee sponsor or the owner itself). */
+  /** Fee payer for the rpc transactions of `owner` (the page passes the owner itself). */
   feePayerFor(owner: string): string
   /** SOL balances from the scan, for the fee check. */
   balances: Map<string, bigint>

@@ -1,4 +1,4 @@
-import { CUSTOM_RPC_HOSTS, DEFAULT_DUST_USD, MAX_SHARED_WALLETS } from '@/config/constants'
+import { CUSTOM_RPC_HOSTS, DEFAULT_DUST_USD } from '@/config/constants'
 
 export interface Settings {
   customSolRpc: string | null
@@ -32,12 +32,4 @@ export function isAllowedCustomRpc(url: string): boolean {
   return CUSTOM_RPC_HOSTS.some((pattern) =>
     pattern.startsWith('*.') ? host.endsWith(pattern.slice(1)) : host === pattern,
   )
-}
-
-export function requiresOwnKeys(
-  walletCount: number,
-  s: Settings,
-): { rpc: boolean; jupiter: boolean } {
-  const over = walletCount > MAX_SHARED_WALLETS
-  return { rpc: over && !s.customSolRpc, jupiter: over && !s.jupiterApiKey }
 }
