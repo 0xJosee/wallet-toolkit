@@ -81,4 +81,4 @@ If `HELIUS_RPC_URL` or `JUPITER_API_KEY` is missing or invalid, both proxies ans
 
 ## License
 
-License: TBD
+MIT — see [LICENSE](LICENSE).
